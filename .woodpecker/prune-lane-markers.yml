@@ -14,6 +14,9 @@
 # that, and that this step shares build.yml's one lane-skip digest pin. Needs
 # no clone: prune reads the markers straight from the remote, and never reads
 # the lane config (`config` is set only so every lane-skip step names it).
+# github_token reaches a cron run because the sovereign-config Woodpecker
+# broker attaches every secret to `cron` (and `manual`) as well as push, tag,
+# release and deployment (its model.rs ALL_EVENTS, since 3.0.1).
 
 when:
   - event: cron

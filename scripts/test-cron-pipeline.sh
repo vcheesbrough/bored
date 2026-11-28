@@ -11,10 +11,11 @@
 #      with;
 #   2. that step uses the same digest-pinned lane-skip image as build.yml's
 #      &lane-skip-image, so bored keeps one pin of the plugin;
-#   3. no other workflow can run on a cron: every `when` rule either names its
-#      events without `cron`, or is `evaluate: 'false'`. A workflow with no
-#      `when`, or a rule with no `event` filter, matches every event, cron
-#      included.
+#   3. no other workflow (.yml or .yaml, as Woodpecker loads both) can run on
+#      a cron: every `when` rule either names its events without `cron`
+#      (a list, or an `include:` map), or is `evaluate: 'false'`. A workflow
+#      with no `when`, a rule with no `event` filter, or an exclude-only
+#      `event:` map matches every other event, cron included.
 # Negative cases mutate the parsed workflows to prove each rule bites.
 #
 # Usage: scripts/test-cron-pipeline.sh   (needs python3 + PyYAML)
@@ -26,8 +27,11 @@ cd "$(dirname "$0")/.."
 python3 - <<'PY'
 import copy
 import glob
+import os
 import re
+import shutil
 import sys
+import tempfile
 
 import yaml
 
@@ -40,6 +44,10 @@ GITHUB_TOKEN = {"from_secret": "github_token"}
 
 def events(rule):
     value = rule.get("event")
+    if isinstance(value, dict):
+        # include/exclude form: an exclude-only rule admits every other event,
+        # cron included, so it counts as unfiltered.
+        value = value.get("include")
     if value is None:
         return None
     return set([value] if isinstance(value, str) else value)
@@ -104,7 +112,13 @@ def check(workflows):
     return problems
 
 
-workflows = {p: yaml.safe_load(open(p)) for p in glob.glob(".woodpecker/*.yml")}
+def load(directory):
+    # Woodpecker loads both extensions as workflows.
+    paths = glob.glob(f"{directory}/*.yml") + glob.glob(f"{directory}/*.yaml")
+    return {".woodpecker/" + os.path.basename(p): yaml.safe_load(open(p)) for p in paths}
+
+
+workflows = load(".woodpecker")
 failed = False
 
 
@@ -137,6 +151,14 @@ def build_on_cron(w):
 
 def vitals_without_events(w):
     w[".woodpecker/code-vitals.yml"]["when"] = [{"branch": "main"}]
+
+
+def vitals_exclude_only(w):
+    w[".woodpecker/code-vitals.yml"]["when"] = [{"event": {"exclude": ["pull_request"]}, "branch": "main"}]
+
+
+def vitals_include_cron(w):
+    w[".woodpecker/code-vitals.yml"]["when"] = [{"event": {"include": ["push", "cron"]}, "branch": "main"}]
 
 
 def build_without_when(w):
@@ -198,6 +220,8 @@ def missing(w):
 cases = [
     ("build.yml admitting cron", build_on_cron),
     ("a workflow rule with no event filter", vitals_without_events),
+    ("an exclude-only event map", vitals_exclude_only),
+    ("an include event map naming cron", vitals_include_cron),
     ("a workflow with no when", build_without_when),
     ("prune also running on push", prune_on_push),
     ("prune running on any cron", prune_on_any_cron),
@@ -216,6 +240,18 @@ cases = [
 for label, change in cases:
     found = mutated(change)
     report(bool(found), f"catches: {label}" + (f" ({found[0]})" if found else ""))
+
+# The loader itself: a .yaml workflow with no `when` must be seen.
+scratch = tempfile.mkdtemp()
+try:
+    for path in glob.glob(".woodpecker/*.yml"):
+        shutil.copy(path, scratch)
+    with open(os.path.join(scratch, "rogue.yaml"), "w") as f:
+        f.write("steps:\n  hi:\n    image: alpine\n    commands: [echo hi]\n")
+    found = check(load(scratch))
+    report(bool(found), "catches: a .yaml workflow with no when" + (f" ({found[0]})" if found else ""))
+finally:
+    shutil.rmtree(scratch)
 
 if failed:
     sys.exit(1)
