@@ -83,7 +83,7 @@ struct NodeView {
     title: String,
     /// The card's tags, in the card's own order (card #661). All of them —
     /// the node's CSS cuts the line off with an ellipsis where it runs out of
-    /// room, and the hover text ([`node_tooltip`]) lists every one.
+    /// room, and the hover text ([`node_label`]) lists every one.
     tags: Vec<String>,
     href: String,
     x: i32,

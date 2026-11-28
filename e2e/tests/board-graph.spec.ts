@@ -212,6 +212,11 @@ test.describe('board link graph', () => {
       'title',
       `#${long.number} Long tags\n${longTags.map((t) => `#${t}`).join(' ')}`
     );
+    // The same text is the link's accessible name: number and title first.
+    await expect(node(page, long.number)).toHaveAttribute(
+      'aria-label',
+      `#${long.number} Long tags\n${longTags.map((t) => `#${t}`).join(' ')}`
+    );
 
     // A `#tag` search highlights the tag that kept the node.
     await page.locator('.navbar-search-input').fill('#bu');
