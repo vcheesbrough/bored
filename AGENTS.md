@@ -100,6 +100,13 @@ hook automates the polling (set `WOODPECKER_TOKEN` for authenticated logs).
   ```
 - Never create or delete `refs/ci/green/*` markers by hand to steer a run;
   deleting one is safe (it costs a re-run), but `FULL_RUN=1` is the tool.
+- **Markers older than 30 days are pruned** by the weekly cron
+  `prune-lane-markers` ([`.woodpecker/prune-lane-markers.yml`](.woodpecker/prune-lane-markers.yml),
+  card #556), the only workflow that may run on `cron`. A new workflow must
+  filter on its events without `cron`;
+  [`scripts/test-cron-pipeline.sh`](scripts/test-cron-pipeline.sh) (step
+  `lane-validation`) fails otherwise. Bumping the lane-skip pin in
+  `build.yml` means bumping it in the prune workflow too.
 
 ### Getting `GITHUB_TOKEN`
 

@@ -98,7 +98,13 @@ e2e is the one expensive run-time test, so it is the one lane (card #531). fmt, 
 - **Forcing a run:** start a manual pipeline with the variable `FULL_RUN=1` (for a flake hunt or a suspected stale marker). It still records the pass.
 - **Publishing after a skip:** publish still runs, so every commit — a docs-only squash-merge to `main` included — gets a deployable version. The image is not untested: its sources are byte-identical to a build that passed e2e, and every other test ran in this pipeline. A key cannot promise byte-identical output (the final stage's `apt-get install` is not version-pinned); `FULL_RUN=1` re-runs e2e when that matters. Skipping publish would leave a docs-only `main` commit with nothing for prod to deploy, and re-running it would skip again.
 - **Errors never skip:** if lane-check cannot read the commit, the config or the markers, e2e runs. A failed mark only costs one re-run.
-- **Markers** live outside `refs/tags`, so clones never fetch them: `git ls-remote origin 'refs/ci/green/*'`. Deleting one is always safe; it only costs a re-run. Nothing prunes them yet; a `prune-lane-markers` cron is card #556.
+- **Markers** live outside `refs/tags`, so clones never fetch them: `git ls-remote origin 'refs/ci/green/*'`. Deleting one is always safe; it only costs a re-run.
+- **Pruning:** the weekly Woodpecker cron `prune-lane-markers` (on `main`) runs [`.woodpecker/prune-lane-markers.yml`](.woodpecker/prune-lane-markers.yml), the plugin's `prune` mode with `days: 30` (card #556): it deletes markers older than 30 days and logs `N of M markers are older than 30 days` and `deleted N markers`. It is the only workflow that runs on `cron`, which [`scripts/test-cron-pipeline.sh`](scripts/test-cron-pipeline.sh) holds (step `lane-validation`). Register it in Woodpecker (repo settings → Crons, or `POST /api/repos/7/cron` with `{"name":"prune-lane-markers","branch":"main","schedule":"@weekly"}`); "Run now" there fires it by hand. To see what it would delete without deleting, run the plugin with `dry_run` (reading a public repo's markers needs no token):
+
+  ```bash
+  docker run --rm -e PLUGIN_MODE=prune -e PLUGIN_DAYS=30 -e PLUGIN_DRY_RUN=true -e CI_REPO=vcheesbrough/bored \
+    "$(sed -n 's/.*&lane-skip-image \(.*\)/\1/p' .woodpecker/build.yml)"
+  ```
 
 ### Required secrets
 
@@ -107,7 +113,7 @@ Pipeline YAML uses `from_secret: <name>` like native Woodpecker secrets, but val
 | Secret | Used by |
 |---|---|
 | `zot_ci_user` / `zot_ci_password` | publish (push to `registry.desync.link`), resolve (read the image's labels there) and deploy-dev / -prod (`docker login` to pull the bored image from it) |
-| `github_token` | `woodpecker-plugin-release-versions` (`version` creates `refs/builds/<version>`, `resolve` lists tags and build refs, `tag` pushes release tags — so it needs push access to the repo), the lane-skip plugin (`lane-check` reads the e2e markers, `lane-mark-e2e` pushes them under `refs/ci/green/`), **and** the `build` step's `docker build --secret id=github_token` (fetches the private `sovereign-config-provider` git dependency — see [Runtime configuration](#runtime-configuration)) |
+| `github_token` | `woodpecker-plugin-release-versions` (`version` creates `refs/builds/<version>`, `resolve` lists tags and build refs, `tag` pushes release tags — so it needs push access to the repo), the lane-skip plugin (`lane-check` reads the e2e markers, `lane-mark-e2e` pushes them under `refs/ci/green/`, the `prune-lane-markers` cron deletes old ones), **and** the `build` step's `docker build --secret id=github_token` (fetches the private `sovereign-config-provider` git dependency — see [Runtime configuration](#runtime-configuration)) |
 | `authentik_api_token` | apply-authentik-blueprint-dev / -prod (Authentik admin API) |
 | `code_vitals_prod_writer_password` | the `code-vitals` workflow — code-vitals' prod writer, from the broker's shared layer (no bored-specific value) |
 | `bored_dev_oidc_client_secret` | blueprint var `AUTHENTIK_BORED_DEV_CLIENT_SECRET` only — deploy-dev reads the OIDC client secret from sovereign-config now, not this secret directly |

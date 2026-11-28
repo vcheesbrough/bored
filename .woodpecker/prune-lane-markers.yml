@@ -1,0 +1,35 @@
+# Weekly cleanup of the lane-skip green markers (card #556).
+#
+# lane-mark-e2e (build.yml) writes a marker at refs/ci/green/e2e/<key> on
+# GitHub whenever e2e passes on a new key, and each keeps its tested commit
+# reachable. Nothing else deletes them. This deletes those older than 30 days
+# and logs the count ("N of M markers are older than 30 days", "deleted N
+# markers"). 30 days is long enough that an active branch's markers survive;
+# deleting a marker is always safe anyway, it only costs e2e one re-run.
+#
+# Runs on the `prune-lane-markers` cron only (registered in Woodpecker on
+# `main`; README § Skipping an unchanged e2e). build.yml and code-vitals.yml
+# filter on push/manual/deployment, so the cron runs nothing else;
+# scripts/test-cron-pipeline.sh (step lane-validation) holds both sides of
+# that, and that this step shares build.yml's one lane-skip digest pin. Needs
+# no clone: prune reads the markers straight from the remote, and never reads
+# the lane config (`config` is set only so every lane-skip step names it).
+# github_token reaches a cron run because the sovereign-config Woodpecker
+# broker attaches every secret to `cron` (and `manual`) as well as push, tag,
+# release and deployment (its model.rs ALL_EVENTS, since 3.0.1).
+
+when:
+  - event: cron
+    cron: prune-lane-markers
+
+skip_clone: true
+
+steps:
+  prune:
+    image: ghcr.io/vcheesbrough/woodpecker-plugin-lane-skip:0.1.0@sha256:be07505d1c29ad2d9b3123e8d25422ea119d53f802161c28bb13cb646428be66
+    settings:
+      mode: prune
+      days: 30
+      config: lanes.yml
+      github_token:
+        from_secret: github_token
