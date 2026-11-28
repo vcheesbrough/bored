@@ -177,7 +177,10 @@ steps:
     # scripts/test-lane-skip.sh: the lane-skip wiring in this file (check
     # before e2e, the guard first, mark only after a pass, publish after e2e),
     # and the covered-file list lane-files wrote — every file e2e reads is in
-    # the key, and the docs a docs-only push changes are not.
+    # the key, and the docs a docs-only push changes are not. Then
+    # scripts/test-cron-pipeline.sh (card #556): prune-lane-markers.yml runs
+    # on its cron only, only prunes, on this file's one lane-skip pin, and no
+    # other workflow admits the cron event.
     when:
       - event: [push, manual]
     depends_on:
@@ -186,6 +189,7 @@ steps:
     commands:
       - apk add --no-cache python3 py3-yaml bash git
       - ./scripts/test-lane-skip.sh .lane/files/app.txt
+      - ./scripts/test-cron-pipeline.sh
 
   e2e:
     # The first command is lane-skip's guard (card #531): when lane-check found
