@@ -36,23 +36,7 @@ pub fn TagEditor(
         let Some(index) = card_index else {
             return Vec::new();
         };
-        let typed = draft.get();
-        let typed = typed.trim();
-        // An empty prefix matches every tag, which is intended: focusing the
-        // input offers the board's tags to browse, and typing narrows them.
-        let current = tags.get();
-        index
-            .all_tags()
-            .into_iter()
-            // Never suggest a tag the card already carries.
-            .filter(|tag| {
-                !current
-                    .iter()
-                    .any(|existing| shared::tags::eq_ignore_case(existing, tag))
-            })
-            .filter(|tag| shared::tags::starts_with_ignore_case(tag, typed))
-            .take(MAX_SUGGESTIONS)
-            .collect::<Vec<String>>()
+        suggest(index.all_tags(), &tags.get(), &draft.get())
     });
 
     // The popup belongs to the input, so focus is what opens and closes it.
@@ -60,6 +44,13 @@ pub fn TagEditor(
     // tags, since an empty prefix matches all of them.
     let input_focused = RwSignal::new(false);
     let popup_open = Signal::derive(move || input_focused.get() && !suggestions.get().is_empty());
+
+    // The `#` every tag is shown with sits in front of the text as a fixed
+    // prefix, so the user never needs to type one (card #667). It shows while
+    // the input is in use; an idle, empty input keeps its quiet `+ tag` hint
+    // instead. The draft check covers a tag left in the box because the server
+    // would reject it, which stays visible after the input loses focus.
+    let show_hash = Signal::derive(move || input_focused.get() || !draft.get().is_empty());
 
     // Append `candidate` to the card's tags and publish the result.
     //
@@ -136,15 +127,32 @@ pub fn TagEditor(
             />
 
             <span class="tag-editor-input-wrap">
+                <Show when=move || show_hash.get() fallback=|| ()>
+                    // Decorative: the input's label already says it holds a
+                    // tag, so a screen reader gains nothing from a lone `#`.
+                    <span class="tag-editor-hash" aria-hidden="true">"#"</span>
+                </Show>
                 <input
                     node_ref=input_ref
                     class="tag-editor-input"
+                    class:tag-editor-input-hashed=move || show_hash.get()
                     type="text"
                     placeholder="+ tag"
                     aria-label="Add tag"
                     prop:value=move || draft.get()
                     on:input=move |ev| {
-                        draft.set(event_target_value(&ev));
+                        let raw = event_target_value(&ev);
+                        let cleaned = strip_typed_hash(&raw);
+                        if cleaned.len() != raw.len() {
+                            // The `#` the user typed is already on screen as
+                            // the fixed prefix, so it leaves the box. Written
+                            // to the element directly rather than trusting the
+                            // `prop:value` binding to notice: when the draft
+                            // was empty and the user typed only `#`, the
+                            // cleaned value equals the old one.
+                            event_target::<web_sys::HtmlInputElement>(&ev).set_value(cleaned);
+                        }
+                        draft.set(cleaned.to_string());
                         // Any edit invalidates the highlighted suggestion.
                         active_suggestion.set(None);
                     }
@@ -323,4 +331,94 @@ pub fn TagChips(
         </Show>
     }
     .into_any()
+}
+
+/// Drop the `#` characters a user typed at the front of a tag.
+///
+/// The editor shows a fixed `#` in front of the input, so a typed one is
+/// redundant, and leaving it in the draft would make it part of the prefix the
+/// suggestions are matched against — where no tag can match it, since stored
+/// tags never start with `#` (`shared::tags::normalize` strips it).
+fn strip_typed_hash(typed: &str) -> &str {
+    typed.trim_start_matches('#')
+}
+
+/// The suggestions for a draft: the board's tags (`board_tags`, already in
+/// display order) that the card does not carry yet (`current`) and that start
+/// with what was typed, ignoring case, capped at [`MAX_SUGGESTIONS`].
+///
+/// An empty draft matches every tag, which is intended: focusing the input
+/// offers the board's tags to browse, and typing narrows them. Surrounding
+/// whitespace and a leading `#` are ignored, so `#ba` narrows the list exactly
+/// as `ba` does instead of emptying it (card #667).
+fn suggest(board_tags: Vec<String>, current: &[String], draft: &str) -> Vec<String> {
+    let prefix = strip_typed_hash(draft.trim());
+    board_tags
+        .into_iter()
+        // Never suggest a tag the card already carries.
+        .filter(|tag| {
+            !current
+                .iter()
+                .any(|existing| shared::tags::eq_ignore_case(existing, tag))
+        })
+        .filter(|tag| shared::tags::starts_with_ignore_case(tag, prefix))
+        .take(MAX_SUGGESTIONS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn strip_typed_hash_drops_every_leading_hash() {
+        assert_eq!(strip_typed_hash("#"), "");
+        assert_eq!(strip_typed_hash("##bug"), "bug");
+        assert_eq!(strip_typed_hash("#bug"), "bug");
+    }
+
+    #[test]
+    fn strip_typed_hash_leaves_other_text_alone() {
+        assert_eq!(strip_typed_hash(""), "");
+        assert_eq!(strip_typed_hash("bug"), "bug");
+        // Only a *leading* `#` is the prefix; one inside the tag is the user's.
+        assert_eq!(strip_typed_hash("c#"), "c#");
+    }
+
+    #[test]
+    fn a_lone_hash_suggests_every_tag_like_an_empty_draft() {
+        // The bug in card #667: typing `#` emptied the list.
+        let board = v(&["backend", "bug", "urgent"]);
+        assert_eq!(suggest(board.clone(), &[], "#"), board);
+        assert_eq!(suggest(board.clone(), &[], ""), board);
+    }
+
+    #[test]
+    fn a_hash_prefixed_draft_narrows_like_the_bare_one() {
+        let board = v(&["backend", "bug", "urgent"]);
+        assert_eq!(suggest(board.clone(), &[], "#b"), v(&["backend", "bug"]));
+        assert_eq!(suggest(board.clone(), &[], "#BU"), v(&["bug"]));
+        assert_eq!(suggest(board, &[], "  ##ur "), v(&["urgent"]));
+    }
+
+    #[test]
+    fn suggestions_skip_tags_the_card_already_has() {
+        let board = v(&["backend", "bug", "urgent"]);
+        assert_eq!(suggest(board, &v(&["BUG"]), "#"), v(&["backend", "urgent"]));
+    }
+
+    #[test]
+    fn suggestions_are_capped() {
+        let board: Vec<String> = (0..MAX_SUGGESTIONS + 3).map(|i| format!("t{i}")).collect();
+        assert_eq!(suggest(board, &[], "#t").len(), MAX_SUGGESTIONS);
+    }
+
+    #[test]
+    fn a_draft_matching_nothing_suggests_nothing() {
+        assert!(suggest(v(&["backend"]), &[], "#zz").is_empty());
+    }
 }
