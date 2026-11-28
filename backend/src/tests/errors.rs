@@ -297,10 +297,13 @@ async fn a_failing_request_logs_its_method_and_path() {
 async fn user_text_cannot_impersonate_a_constraint_violation() {
     let db = db::connect_test().await.expect("test db");
     seed_cards(&db).await;
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     sqlx::query(
         "CREATE UNIQUE INDEX test_body_unique ON cards (body) WHERE body = 'card_links_pair'",
     )
-    .execute(&db)
+    .execute(&mut owner)
     .await
     .expect("index created");
     let insert = |id: &'static str| {
@@ -349,8 +352,11 @@ const SENSITIVE: &str = "SECRET-card-body-7f3a";
 /// Drop `cards.body`'s NOT NULL and clear every body, so any read of a card
 /// fails to decode — a genuine 500 from inside the driver.
 async fn break_card_bodies(db: &Db) {
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(db).await;
     sqlx::query("ALTER TABLE cards ALTER COLUMN body DROP NOT NULL")
-        .execute(db)
+        .execute(&mut owner)
         .await
         .expect("constraint dropped");
     sqlx::query("UPDATE cards SET body = NULL")
@@ -366,8 +372,11 @@ async fn a_failed_check_keeps_constraint_and_table_but_not_the_row() {
 
     // A CHECK violation's detail is "Failing row contains (…)" — every value
     // of the rejected row, the card body included.
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     sqlx::query("ALTER TABLE cards ADD CONSTRAINT probe CHECK (body NOT LIKE 'SECRET%')")
-        .execute(&db)
+        .execute(&mut owner)
         .await
         .expect("constraint added");
     let error = sqlx::query(
@@ -507,8 +516,11 @@ async fn an_unmapped_unique_index_keeps_index_and_table_but_not_the_value() {
 
     // A unique index `classify` does not translate into a 409, so a
     // violation of it is a 500 — the path whose log line must be redacted.
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     sqlx::query("CREATE UNIQUE INDEX test_body_unique ON cards (body) WHERE body <> 'b'")
-        .execute(&db)
+        .execute(&mut owner)
         .await
         .expect("index created");
     let create = |id: &'static str| {

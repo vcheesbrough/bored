@@ -115,6 +115,8 @@ Pipeline YAML uses `from_secret: <name>` like native Woodpecker secrets, but val
 | `bored_mcp_prod_client_secret` | blueprint var `AUTHENTIK_BORED_MCP_PROD_CLIENT_SECRET` (MCP OAuth client; prod deploys only) |
 | `bored_dev_sovereign_access_url` | deploy-dev — read-only sovereign-config connection URL for `/bored/dev/server` |
 | `bored_prod_sovereign_access_url` | deploy-prod — read-only sovereign-config connection URL for `/bored/prod/server` |
+| `bored_dev_migrate_sovereign_access_url` | deploy-dev — read-only sovereign-config connection URL for `/bored/dev/migrate`, mounted into the `migrate` container only (the schema owner's database login; see [Database](#database)) |
+| `bored_prod_migrate_sovereign_access_url` | deploy-prod — the same, for `/bored/prod/migrate` |
 | `bored_devops_sovereign_access_url` | deploy-dev / deploy-prod — `SOVEREIGN_CONFIG_URL` for `sovereign-config render`: read-only connection **`bored-devops`** rooted at `/bored/devops` (the telemetry layer; see [Telemetry](#telemetry)) |
 | `claude_oauth_token` | PR review agent |
 | `pr_reviewer_gh_app_id` | PR review agent |
@@ -138,18 +140,47 @@ The container runs its own rustls listener on port 443 with a self-signed cert; 
 
 ### Database
 
-Each environment runs its own Postgres 16 (`bored-db` in `deploy/docker-compose.yml`, pinned by digest) on a network private to the compose project; only the backend and its `migrate` step can reach it. Both connect with the `database` config group (below). The schema in [`backend/migrations/`](backend/migrations/) is applied by `migrate`, never by the server ([Migrations](#migrations)); an unreachable database, or one `migrate` has not brought up to date, stops the server's startup before the listener binds. `POSTGRES_PASSWORD` for the container is rendered from `/bored/devops/<env>/compose/POSTGRES_PASSWORD`, an **alias** of the backend's own `/bored/<env>/server/database/password`, so the two cannot disagree.
+Each environment runs its own Postgres 16 (`bored-db` in `deploy/docker-compose.yml`, pinned by digest) on a network private to the compose project; only the backend and its `migrate` step can reach it. The schema in [`backend/migrations/`](backend/migrations/) is applied by `migrate`, never by the server ([Migrations](#migrations)); an unreachable database, or one `migrate` has not brought up to date, stops the server's startup before the listener binds.
+
+#### Logins
+
+Three roles, each with one job (card #642 split the first two; the third is the [SQL console](#sql-console)'s):
+
+| Role | Who logs in as it | What it can do | Password |
+|---|---|---|---|
+| `bored` | `migrate` only — a container that exits | Everything: it owns the schema, and the postgres image creates it as a **superuser** | `/bored/<env>/migrate/database/password`; `/bored/devops/<env>/compose/POSTGRES_PASSWORD` is an **alias** of it, so the database container and `migrate` cannot disagree |
+| `bored_app` | the backend, for its whole life | `SELECT`/`INSERT`/`UPDATE`/`DELETE` on bored's tables and use of its sequences; `SELECT` only on `_sqlx_migrations`. No `CREATE`, `DROP`, `ALTER`, `TRUNCATE`, no roles, no host files | `/bored/<env>/server/database/password`; `/bored/<env>/migrate/server-role/password` is an **alias** of it, so the password `migrate` sets is the one the backend logs in with |
+| `bored_pgweb` | the SQL console | `SELECT` only | `/bored/devops/<env>/compose/PGWEB_DB_PASSWORD` |
+
+- **Who creates what.** A migration (`20261128120000_server_role.sql`) creates `bored_app` with no login and no password, grants it the rows, and sets default privileges so tables and sequences later migrations add are covered without another `GRANT`. `migrate`'s second step, `roles`, then gives it `LOGIN` and its password, on every deploy.
+- **Each process reads only its own credential.** The backend's sovereign-config connection is rooted at `/bored/<env>/server` and `migrate`'s at `/bored/<env>/migrate`; each container is mounted only its own access URL, as a secret file. So the owner's password is not in the backend's container, its config, or anything its connection can read. `scripts/test-compose-credentials.sh` (step `compose-credentials`) holds the compose file to that, and `scripts/deploy-app.sh` refuses a deploy whose two URLs are missing or the same.
+- **Rotating the backend's password:** write a new `/bored/<env>/server/database/password`, then redeploy. `migrate` sets it on the role and the deploy recreates the backend (`up --force-recreate`), which reads the new value. Between the write and the deploy the running backend is unaffected, unless it restarts: it would then read a password the role does not have yet.
+- **Rotating the owner's password:** `ALTER ROLE bored PASSWORD '…'` inside the running `bored-db` (Postgres reads `POSTGRES_PASSWORD` only when it first initialises its volume), then write the same value to `/bored/<env>/migrate/database/password`. The backend is not involved.
+- **Never give the backend the owner's login** (a `user` leaf of `bored`, or the owner's password, under `/bored/<env>/server/database`): it works, and silently undoes the split.
+- **The password never reaches a log.** `migrate` has Postgres build the `ALTER ROLE` statement itself (`format()` with `%L`, from a bound parameter), inside a transaction that first switches off statement, slow-statement and error-statement logging for itself; on bored's side only the error's class is ever logged.
+
+**Adopting the split in an environment** (once, before its first deploy of 1.88 or later; it changes nothing the running 1.87 backend reads):
+
+1. Create `/bored/<env>/migrate/database/password` holding the current owner password — today's `/bored/<env>/server/database/password` — and make `/bored/devops/<env>/compose/POSTGRES_PASSWORD` an alias of it.
+2. Create `/bored/<env>/migrate/server-role/password` as an alias of `/bored/<env>/server/database/password`.
+3. Create a read-only sovereign-config connection rooted at `/bored/<env>/migrate` and store its URL as the Woodpecker secret `bored_<env>_migrate_sovereign_access_url`.
+4. Deploy. The backend now logs in as `bored_app`. Its password is still the same *value* as the owner's.
+5. Give the owner a password of its own (rotate the owner, above), so the value the backend holds no longer opens the owner's login. Until this step the split is in place but the two passwords are equal.
+
+Doing step 5's rotation on the backend's password instead also works, at the cost of the restart window described above.
+
+**Rolling back past the split.** An image older than 1.88 logs in as `bored` with `/bored/<env>/server/database/password`, for both its server and its `migrate`. Before deploying one, put the owner's password back in that leaf (and, if a `user` leaf was ever added there, remove it). The `bored_app` role and its grants stay; they do not affect an older release.
 
 #### Migrations
 
-Every deploy runs **`migrate`** (card #640, the machine-global `migrations` skill): a one-shot container from the backend's own image, `bored-backend migrate`, service `migrate` in `deploy/docker-compose.yml`. It applies every embedded migration not yet applied, logs how many (`migrate step complete: schema is current`), exports one root span per step (`migrate schema`, with `bored.migrate.applied`, or `error.type` on failure), and exits. It is `restart: "no"`, so it runs only at a deploy, never on a container restart or host reboot.
+Every deploy runs **`migrate`** (card #640, the machine-global `migrations` skill): a one-shot container from the backend's own image, `bored-backend migrate`, service `migrate` in `deploy/docker-compose.yml`. It runs two steps. `schema` applies every embedded migration not yet applied and logs how many (`migrate step complete: schema is current`). `roles` (card #642) gives the backend's database role its login and password ([Logins](#logins)). Each step exports one root span (`migrate schema`, with `bored.migrate.applied`; `migrate roles`; either with `error.type` on failure). Then it exits. It is `restart: "no"`, so it runs only at a deploy, never on a container restart or host reboot.
 
 - **The server verifies, never applies.** At startup it reads `_sqlx_migrations` and refuses to serve, exiting non-zero, if a migration it embeds is pending (`migration_pending`, naming `bored-backend migrate`), was applied under a different checksum (`migration_changed`) or was left failed (`migration_dirty`). A deploy that skipped `migrate` fails loudly instead of looking healthy.
 - **Order, and what a failure leaves.** `scripts/deploy-app.sh` starts Postgres and `migrate`, waits for `migrate` to exit (`docker wait` on its container; `compose wait` would miss one that had already exited), and only then replaces the backend (`up --no-deps bored`). It is a step of its own because, given `up bored`, compose stops the running backend *before* it starts the `migrate` that backend depends on. A failed `migrate` therefore fails the deploy with its log printed and the old backend still serving. Fix forward, or re-run the deploy if the cause was transient; never apply a migration by hand against prod.
 - **Checking a deploy:** `docker inspect -f '{{.State.ExitCode}}' bored-dev-migrate-1` (prod: `bored-migrate-1`) is `0`; an exited `migrate` is expected, not down. Its log is in Loki under `service_name=bored`.
 - **Compatibility.** `migrate` runs while the previous release still serves, so every migration must work with release N-1: expand in one release, contract (drop, rename, tighten) in a later one. Migrations are forward-only; never edit an applied one (sqlx checksums them).
 - **Rollback** is deploying an older image. Its `migrate` and its server both tolerate migrations they do not know, applied by a newer release (`set_ignore_missing(true)`); nothing is un-applied. This holds for images from 1.84 on; older images refuse a database with a migration newer than theirs.
-- **Credentials.** `migrate` reads the database login exactly as the server does: from sovereign-config, through the access URL mounted as a secret *file* (`/run/secrets/SOVEREIGN_CONFIG_ACCESS_URL_FILE`), never `environment:`. An exited container keeps its environment in `docker inspect`. For now both use the one `bored` login, the schema owner. Card #642 splits it into an owner login for `migrate` and a read/write one for the server.
+- **Credentials.** `migrate` reads its config from sovereign-config as the server does, but through an access URL of its own, mounted as a secret *file* (`/run/secrets/SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE`), never `environment:`: an exited container keeps its environment in `docker inspect`. That connection is rooted at `/bored/<env>/migrate`, which holds the schema owner's login and the password for the backend's role; the server's connection cannot read it ([Logins](#logins)).
 - **Session limits.** `migrate` connects with the backend's own session limits (`statement_timeout` 30 s, `lock_timeout` 15 s), so a migration that needs a lock the serving release holds fails fast instead of queueing requests behind it. A migration that genuinely needs longer sets `SET LOCAL statement_timeout` itself.
 - **e2e** runs the same `migrate` service before the backend (`e2e/docker-compose.test.yml`), started with `--no-attach migrate` because compose v2.33 ends an `--abort-on-container-exit` run when any attached container exits, even with 0.
 
@@ -267,9 +298,19 @@ Each config group is written to its own sub-branch:
                                           # mcp/issuer-url, mcp/client-id
 /bored/{dev,prod}/server/session         # cookie-key (secret) — required whenever oidc is configured
 /bored/{dev,prod}/server/observability   # environment, log-level
-/bored/{dev,prod}/server/database        # password (secret); host comes from compose
-                                          # (BORED__DATABASE__HOST), port/name/user default to
-                                          # 5432 / bored / bored
+/bored/{dev,prod}/server/database        # password (secret) of the read/write role; host comes
+                                          # from compose (BORED__DATABASE__HOST), port/name/user
+                                          # default to 5432 / bored / bored_app
+```
+
+`bored-backend migrate` reads a subtree of its own, through its own connection (see
+[Logins](#logins)); the server cannot read it:
+
+```
+/bored/{dev,prod}/migrate/database       # password (secret) of the schema owner; user defaults
+                                          # to bored
+/bored/{dev,prod}/migrate/server-role    # password (secret): what migrate sets on bored_app —
+                                          # an alias of server/database/password
 ```
 
 `server/*` (`http-port`, `tls-cert`, `tls-key`, `static-dir`) is **never** stored in
@@ -281,11 +322,14 @@ auth-disabled mode (a synthetic `anonymous` claim), matching local-dev behavior;
 makes every other `oidc` leaf (and `session/cookie-key`) a required, fail-closed startup error if
 missing.
 
-**Access URLs.** Each environment has one read-only sovereign-config connection scoped to its own
-subtree (`/bored/dev/server`, `/bored/prod/server`), stored as a Woodpecker secret **in
-sovereign-config itself** — `/woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_sovereign_access_url`
-— alongside bored's other Woodpecker secrets (the mini-config broker cutover). Rotation is
-`rotate_connection` + rewrite that Woodpecker secret + redeploy; no app change, no image rebuild.
+**Access URLs.** Each environment has two read-only sovereign-config connections, each scoped to
+its own subtree: the server's (`/bored/dev/server`, `/bored/prod/server`) and `migrate`'s
+(`/bored/dev/migrate`, `/bored/prod/migrate`; card #642). Both are stored as Woodpecker secrets
+**in sovereign-config itself** —
+`/woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_sovereign_access_url` and
+`…/bored_{dev,prod}_migrate_sovereign_access_url` — alongside bored's other Woodpecker secrets (the
+mini-config broker cutover). Rotation is `rotate_connection` + rewrite that Woodpecker secret +
+redeploy; no app change, no image rebuild.
 
 **Version pin.** `backend/Cargo.toml` pins `sovereign-config-provider` to a sovereign-config
 release tag (currently `3.0.1`, the oldest release that speaks protocol `v6`; the deployed server
@@ -416,8 +460,14 @@ carries on. Client metrics are refused (`ALLOWED_METRIC_NAMES` empty).
 docker run -d --name bored-pg -e POSTGRES_USER=bored -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=bored \
   -p 5432:5432 postgres:16-alpine
 
-# Backend (plain HTTP on :3000 by default; anonymous auth when oidc.issuer-url is unset)
-BORED__DATABASE__HOST=localhost BORED__DATABASE__PASSWORD=dev cargo run -p backend
+# The schema, and the login of the backend's own role (bored_app). migrate connects as the
+# owner (bored, the POSTGRES_USER above); run it again after pulling a new migration.
+BORED__DATABASE__HOST=localhost BORED__DATABASE__PASSWORD=dev \
+  BORED__SERVER_ROLE__PASSWORD=dev-app cargo run -p backend -- migrate
+
+# Backend (plain HTTP on :3000 by default; anonymous auth when oidc.issuer-url is unset).
+# It logs in as bored_app, with the password migrate was just given for it.
+BORED__DATABASE__HOST=localhost BORED__DATABASE__PASSWORD=dev-app cargo run -p backend
 
 # Backend tests: each test creates its own database on the server DATABASE_URL names.
 # with-test-postgres.sh starts (and afterwards removes) a throwaway server for them.

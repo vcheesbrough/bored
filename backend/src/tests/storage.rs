@@ -276,6 +276,9 @@ async fn restoring_a_card_whose_number_was_taken_draws_a_fresh_one() {
 /// same column — a stand-in for a create landing mid-cascade — at most
 /// `times` times (a counter table bounds it).
 async fn add_a_card_after_each_delete(db: &crate::db::Db, times: i32) {
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(db).await;
     for statement in [
         "CREATE TABLE late_inserts (remaining integer NOT NULL)".to_string(),
         format!("INSERT INTO late_inserts VALUES ({times})"),
@@ -294,7 +297,7 @@ async fn add_a_card_after_each_delete(db: &crate::db::Db, times: i32) {
             .to_string(),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(db)
+            .execute(&mut owner)
             .await
             .expect("test trigger");
     }
@@ -406,6 +409,9 @@ async fn a_card_moved_out_mid_delete_survives_in_its_new_column() {
         })
         .await
         .json();
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     for statement in [
         format!(
             "INSERT INTO cards (id, column_id, body, position) VALUES \
@@ -427,7 +433,7 @@ async fn a_card_moved_out_mid_delete_survives_in_its_new_column() {
             .to_string(),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&db)
+            .execute(&mut owner)
             .await
             .expect("setup");
     }
@@ -525,6 +531,9 @@ async fn a_move_during_a_cascade_card_step_waits_for_the_row_lock() {
         })
         .await
         .json();
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     for statement in [
         format!(
             "INSERT INTO cards (id, column_id, body, position) VALUES ('k1', '{}', 'x', 1)",
@@ -552,7 +561,7 @@ async fn a_move_during_a_cascade_card_step_waits_for_the_row_lock() {
             .to_string(),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&db)
+            .execute(&mut owner)
             .await
             .expect("setup");
     }
@@ -583,13 +592,19 @@ async fn a_parent_deleted_during_a_restore_is_the_same_422() {
         .delete(&format!("/api/columns/{}", column.id))
         .await
         .assert_status(StatusCode::NO_CONTENT);
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     for statement in [
         "CREATE FUNCTION drop_parent() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN DELETE FROM boards WHERE id = NEW.board_id; RETURN NEW; END $$",
         "CREATE TRIGGER drop_parent BEFORE INSERT ON columns \
          FOR EACH ROW EXECUTE FUNCTION drop_parent()",
     ] {
-        sqlx::query(statement).execute(&db).await.expect("setup");
+        sqlx::query(statement)
+            .execute(&mut owner)
+            .await
+            .expect("setup");
     }
     let delete_row: String = sqlx::query_scalar(
         "SELECT id FROM audit_log WHERE entity_type = 'column' AND action = 'delete'",
@@ -631,13 +646,19 @@ async fn a_link_to_a_card_deleted_mid_create_is_not_found() {
             .json();
         ids.push(card.id);
     }
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     for statement in [
         "CREATE FUNCTION drop_successor() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN DELETE FROM cards WHERE id = NEW.successor_id; RETURN NEW; END $$",
         "CREATE TRIGGER drop_successor BEFORE INSERT ON card_links \
          FOR EACH ROW EXECUTE FUNCTION drop_successor()",
     ] {
-        sqlx::query(statement).execute(&db).await.expect("setup");
+        sqlx::query(statement)
+            .execute(&mut owner)
+            .await
+            .expect("setup");
     }
 
     server
@@ -666,13 +687,19 @@ async fn a_column_for_a_board_deleted_mid_create_is_not_found() {
         })
         .await
         .json();
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     for statement in [
         "CREATE FUNCTION drop_board() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN DELETE FROM boards WHERE id = NEW.board_id; RETURN NEW; END $$",
         "CREATE TRIGGER drop_board BEFORE INSERT ON columns \
          FOR EACH ROW EXECUTE FUNCTION drop_board()",
     ] {
-        sqlx::query(statement).execute(&db).await.expect("setup");
+        sqlx::query(statement)
+            .execute(&mut owner)
+            .await
+            .expect("setup");
     }
     server
         .post(&format!("/api/boards/{}/columns", board.name))

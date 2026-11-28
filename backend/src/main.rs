@@ -204,10 +204,15 @@ async fn guarded<T>(
 /// before it does anything else: the log level, and the check that the
 /// configured environment and the telemetry resource agree.
 ///
+/// `default_database_user` is the login the command connects as unless
+/// config names another: the read/write role for the server, the schema
+/// owner for `migrate` (card #642; see `config::build_config`).
+///
 /// Returns the whole config for the caller to take its own groups from, and
-/// the `database` group, which both commands use.
+/// the `database` group, which both commands use — each for its own login.
 fn load_config(
     telemetry: &observability::Telemetry,
+    default_database_user: &str,
 ) -> Result<
     (
         ::config::Config,
@@ -230,9 +235,9 @@ fn load_config(
     let cfg = tokio::task::block_in_place(|| {
         if config::sovereign_source_enabled() {
             tracing::info_span!("sovereign-config load", otel.kind = "client")
-                .in_scope(config::build_config)
+                .in_scope(|| config::build_config(default_database_user))
         } else {
-            config::build_config()
+            config::build_config(default_database_user)
         }
     })?;
     let observability = config::load_group::<config::ObservabilityConfig>(&cfg, "observability")?;
@@ -249,20 +254,26 @@ fn load_config(
 /// `bored-backend migrate`: load config, run every migrate step, exit. The
 /// deploy's `migrate` service (card #640); see `migrate.rs`.
 ///
-/// It reads the same config the server does — the database login comes from
-/// sovereign-config through the access-URL secret *file* — so the two can
-/// never be pointed at different databases.
+/// It loads config the way the server does, but through its **own**
+/// sovereign-config connection (card #642): the deploy mounts a different
+/// access-URL secret file into the `migrate` container, rooted at
+/// `/bored/<env>/migrate`. There `database/*` is the schema owner's login,
+/// which the server's connection cannot read, and `server-role/password` is
+/// the password this step gives the server's role.
 async fn run_migrate(telemetry: &observability::Telemetry) -> Result<(), StartupError> {
-    let (cfg, _observability, database) = load_config(telemetry)?;
+    let (cfg, _observability, database) = load_config(telemetry, config::OWNER_DATABASE_USER)?;
+    let server_role = config::load_group::<config::ServerRoleConfig>(&cfg, "server-role")?;
     drop(cfg);
-    migrate::run(&database).await?;
+    migrate::run(&database, &server_role).await?;
     Ok(())
 }
 
 /// Load config, connect the database, build the app, serve until SIGTERM or
 /// Ctrl-C, then drain.
 async fn run(telemetry: &observability::Telemetry) -> Result<(), StartupError> {
-    let (cfg, observability, database) = load_config(telemetry)?;
+    // The server's login is the read/write role: it can read and write
+    // rows but not change the schema (card #642).
+    let (cfg, observability, database) = load_config(telemetry, config::SERVER_DATABASE_USER)?;
     let oidc = config::load_optional_oidc(&cfg)?; // None => auth-disabled mode
     let session = oidc
         .is_some()

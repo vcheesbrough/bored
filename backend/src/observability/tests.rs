@@ -582,8 +582,11 @@ async fn a_server_error_marks_the_span_and_the_metric_with_error_type() {
         .await;
     // Make the stored card unreadable (the same fault `tests/errors.rs` uses),
     // so listing the column fails inside the driver: a genuine 500.
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     sqlx::query("ALTER TABLE cards ALTER COLUMN body DROP NOT NULL")
-        .execute(&db)
+        .execute(&mut owner)
         .await
         .unwrap();
     sqlx::query("UPDATE cards SET body = NULL")
@@ -2476,7 +2479,7 @@ fn process_memory_is_read_from_proc() {
 /// error status. Read from what the exporter received.
 #[tokio::test]
 async fn the_migrate_step_is_a_root_span_with_its_outcome() {
-    use crate::tests::db_support::empty_test_database;
+    use crate::tests::db_support::{empty_test_database, test_server_role};
 
     let (pipeline, subscriber) = Pipeline::new(CapturedWriter::default(), "info");
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -2489,7 +2492,9 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
 
     // Success: a fresh database, every migration applied.
     let (pool, config) = empty_test_database().await.expect("test database");
-    crate::migrate::run(&config).await.expect("migrate");
+    crate::migrate::run(&config, &test_server_role())
+        .await
+        .expect("migrate");
     let expected = crate::migrate::migrator().iter().count() as i64;
     let spans = pipeline.finished_spans();
     let step = spans
@@ -2520,7 +2525,7 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
         .execute(&pool)
         .await
         .expect("corrupt the checksums");
-    crate::migrate::run(&config)
+    crate::migrate::run(&config, &test_server_role())
         .await
         .expect_err("migrate refuses changed migrations");
     let spans = pipeline.finished_spans();

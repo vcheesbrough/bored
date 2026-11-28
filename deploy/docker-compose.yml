@@ -78,7 +78,12 @@ services:
       # Postgres (card #471): the service below, on the project's private
       # network. Topology, not a secret, so it lives here; the password is the
       # `database/password` leaf the app reads from sovereign-config, and port,
-      # name and user take the backend's defaults (5432, bored, bored).
+      # name and user take the backend's defaults (5432, bored, bored_app).
+      #
+      # `bored_app` is the read/write role (card #642): rows, not the schema.
+      # The owner's login (`bored`, a superuser) is not in this container at
+      # all — its password lives under /bored/<env>/migrate, which the access
+      # URL above cannot read, and only `migrate` is given the URL that can.
       - BORED__DATABASE__HOST=bored-db
     # Telemetry: the standard OTEL_* variables, from a file the deploy writes
     # and deletes around `docker compose up` (scripts/compose-up-with-otel.sh,
@@ -137,12 +142,14 @@ services:
   # `restart: "no"` and compose honouring `depends_on` only at `up` mean it
   # runs once per deploy, never on a container restart or a host reboot.
   #
-  # Credentials: the same as the backend's, and only as a secret *file* — the
-  # sovereign-config access URL, from which it reads
-  # /bored/<env>/server/database/*. Never `environment:`: an exited container
-  # keeps its environment in `docker inspect` until the next `up`. One login
-  # for both, for now (the `bored` owner); the split into an owner login here
-  # and a read/write one for the backend is a follow-up (README § Database).
+  # Credentials (card #642): its OWN sovereign-config access URL, not the
+  # backend's — a connection rooted at /bored/<env>/migrate, from which it
+  # reads the schema owner's login (`database/*`, the `bored` superuser) and
+  # the password it gives the backend's role (`server-role/password`). The
+  # backend's URL cannot read that subtree, so the owner's password reaches
+  # this container only, and it exits. Only ever as a secret *file*, never
+  # `environment:`: an exited container keeps its environment in
+  # `docker inspect` until the next `up`.
   migrate:
     image: registry.desync.link/bored:${BORED_IMAGE_TAG:?BORED_IMAGE_TAG is required}
     command: ["./bored-backend", "migrate"]
@@ -164,15 +171,19 @@ services:
       # its migrate step must agree on which deployment they are, and
       # telemetry refuses to start if this and the resource disagree.
       - BORED__OBSERVABILITY__ENVIRONMENT=${APP_ENV:?APP_ENV is required}
-      - SOVEREIGN_CONFIG_ACCESS_URL_FILE=/run/secrets/SOVEREIGN_CONFIG_ACCESS_URL_FILE
+      # The variable the binary reads is the same one as in the backend; the
+      # *file* it names is this service's own secret (see "Credentials").
+      - SOVEREIGN_CONFIG_ACCESS_URL_FILE=/run/secrets/SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE
       - BORED__DATABASE__HOST=bored-db
     # Telemetry exactly as the backend's (see there).
     env_file:
       - path: otel.env
         required: false
         format: raw
+    # Never the backend's SOVEREIGN_CONFIG_ACCESS_URL_FILE, and never this
+    # one on the backend: scripts/test-compose-credentials.sh holds that line.
     secrets:
-      - SOVEREIGN_CONFIG_ACCESS_URL_FILE
+      - SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE
     # Both of the backend's networks: Postgres is on the private one, and the
     # telemetry endpoint and sovereign-config are reached the way the backend
     # reaches them. No Traefik labels: it serves nothing.
@@ -197,9 +208,9 @@ services:
       # A file, not the variable itself, so the password is not in the
       # container's environment (the same convention as the backend's
       # SOVEREIGN_CONFIG_ACCESS_URL_FILE). The secret below is rendered by the
-      # deploy from /bored/devops/<env>/compose, an alias of the very leaf the
-      # backend reads (/bored/<env>/server/database/password), so the two can
-      # never disagree. Never in git.
+      # deploy from /bored/devops/<env>/compose, an alias of the very leaf
+      # `migrate` reads (/bored/<env>/migrate/database/password — the owner's,
+      # card #642), so the two can never disagree. Never in git.
       POSTGRES_PASSWORD_FILE: /run/secrets/POSTGRES_PASSWORD
     secrets:
       - POSTGRES_PASSWORD
@@ -368,6 +379,12 @@ secrets:
   # rather than leaving the connection URL in the container's process env.
   SOVEREIGN_CONFIG_ACCESS_URL_FILE:
     environment: SOVEREIGN_CONFIG_ACCESS_URL_FILE
+  # `migrate`'s own connection (card #642), rooted at /bored/<env>/migrate:
+  # the Woodpecker secret `bored_{dev,prod}_migrate_sovereign_access_url`.
+  # Mounted into `migrate` alone — it is what can read the schema owner's
+  # password.
+  SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE:
+    environment: SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE
   # Rendered into the deploy's environment by `sovereign-config render
   # /bored/devops/<env>/compose` (card #471); compose materialises it as a file.
   POSTGRES_PASSWORD:

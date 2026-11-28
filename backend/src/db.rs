@@ -49,16 +49,26 @@ pub(crate) enum DbOperation {
     Insert,
     Update,
     Delete,
+    /// `SET` of a session or transaction setting (the migrate step's `roles`
+    /// step, card #642).
+    Set,
+    /// `LOCK TABLE`.
+    Lock,
+    /// `ALTER` of a database object — a role's login, not a table's rows.
+    Alter,
 }
 
 impl DbOperation {
     /// Every variant, for the every-variant label test.
     #[cfg(test)]
-    pub(crate) const ALL: [DbOperation; 4] = [
+    pub(crate) const ALL: [DbOperation; 7] = [
         DbOperation::Select,
         DbOperation::Insert,
         DbOperation::Update,
         DbOperation::Delete,
+        DbOperation::Set,
+        DbOperation::Lock,
+        DbOperation::Alter,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -67,6 +77,9 @@ impl DbOperation {
             DbOperation::Insert => "INSERT",
             DbOperation::Update => "UPDATE",
             DbOperation::Delete => "DELETE",
+            DbOperation::Set => "SET",
+            DbOperation::Lock => "LOCK",
+            DbOperation::Alter => "ALTER",
         }
     }
 }

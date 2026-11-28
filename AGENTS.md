@@ -144,8 +144,9 @@ sh scripts/test-deploy-app.sh </dev/null              # Dockerfile frontend-buil
 # The sql-console-script-validation step (alpine + python3 bash curl jq):
 ./scripts/test-smoke-sql-console.sh
 ./scripts/test-attach-sqltool-outpost.sh
-# The metrics-network-order step (docker CLI image + jq):
+# The metrics-network-order and compose-credentials steps (docker CLI image + jq):
 ./scripts/test-metrics-network-order.sh
+./scripts/test-compose-credentials.sh
 ```
 
 `cargo test -p frontend` is deliberately untargeted: `frontend` is a
@@ -227,15 +228,28 @@ lives in **sovereign-config**, not in `.woodpecker/build.yml` env blocks — see
 layering model and subtree layout.
 
 - **Change a value** with the sovereign-config MCP/CLI (`put` / `put_secret` against
-  `/bored/{dev,prod}/server/{oidc,session,observability,database}`), then redeploy. Do **not**
+  `/bored/{dev,prod}/server/{oidc,session,observability,database}`, or `migrate`'s own
+  `/bored/{dev,prod}/migrate/{database,server-role}`), then redeploy. Do **not**
   add a value back into `.woodpecker/build.yml` or `deploy/docker-compose.yml` — the
   whole point of card #288 was collapsing those inline blocks into one access-URL
   secret.
-- **The database password** is `/bored/{dev,prod}/server/database/password`; the
-  deploy's `/bored/devops/{dev,prod}/compose/POSTGRES_PASSWORD` is an **alias** of it,
-  so rotating it is one write (then redeploy — and `ALTER ROLE bored PASSWORD …` inside
-  the running `bored-db`, since Postgres only reads `POSTGRES_PASSWORD` when it first
-  initialises its volume).
+- **Two database logins, two passwords** (card #642; README § Logins has the table,
+  the adoption steps and the rollback note):
+  - **The server's** — role `bored_app`, read/write on rows only — is
+    `/bored/{dev,prod}/server/database/password`; `…/migrate/server-role/password` is an
+    **alias** of it. Rotating it is one write and a redeploy: `migrate` sets it on the
+    role, and the deploy recreates the backend so it reads the new value.
+  - **The owner's** — role `bored`, a superuser, used by `migrate` only — is
+    `/bored/{dev,prod}/migrate/database/password`; the deploy's
+    `/bored/devops/{dev,prod}/compose/POSTGRES_PASSWORD` is an **alias** of it. Rotating
+    it is `ALTER ROLE bored PASSWORD …` inside the running `bored-db` (Postgres only
+    reads `POSTGRES_PASSWORD` when it first initialises its volume), then the write.
+  - **Never** put the owner's password, or a `user` leaf naming `bored`, under
+    `/bored/{dev,prod}/server/database`, and never mount `migrate`'s access URL into the
+    backend or reuse one URL for both: each works, and each hands the long-running
+    server the login that can drop tables and read host files.
+    `scripts/test-compose-credentials.sh` and `scripts/deploy-app.sh` refuse the
+    compose-level forms of this; nothing can refuse the store-level ones.
 - **The SQL console's credentials** (card #473) are `/bored/devops/{dev,prod}/compose/`
   `PGWEB_DB_PASSWORD` (the `bored_pgweb` role's password; the deploy sets it on
   every run, so rotating it is one write and a redeploy) and
@@ -247,8 +261,9 @@ layering model and subtree layout.
   the one group that stays out of sovereign-config — it's image-internal, set via
   `Dockerfile` `ENV BORED__SERVER__*` or in-code defaults.
 - **Rotating an access URL:** sovereign-config `rotate_connection` + rewrite the
-  Woodpecker secret (`bored_{dev,prod}_sovereign_access_url`, itself stored in
-  sovereign-config) + redeploy. No app change, no image rebuild.
+  Woodpecker secret (`bored_{dev,prod}_sovereign_access_url` for the server,
+  `bored_{dev,prod}_migrate_sovereign_access_url` for `migrate`; both themselves stored
+  in sovereign-config) + redeploy. No app change, no image rebuild.
 - **Bumping the sovereign-config server:** the provider dependency in
   `backend/Cargo.toml` negotiates a protocol version on connect, so a server upgrade
   needs no bored rebuild. Bump the `tag` to pick up client fixes, and before the
@@ -401,14 +416,24 @@ card #640. How it runs: README § Migrations.
 | Item | Value |
 | --- | --- |
 | **Command** | `bored-backend migrate` (`backend/src/migrate.rs`), service `migrate` in `deploy/docker-compose.yml` and `e2e/docker-compose.test.yml` |
-| **Steps** | one: `schema`, the embedded `backend/migrations/` (root span `migrate schema`). A backfill or external setup a release needs is added as a later step, never to the server |
+| **Steps** | two, in order: `schema`, the embedded `backend/migrations/` (root span `migrate schema`); then `roles` (card #642), which gives the server's database role `bored_app` its `LOGIN` and password from config, on every run (root span `migrate roles`). A backfill or external setup a release needs is added as a later step, never to the server |
 | **Server** | verifies at startup (`migrate::verify`, from `db::connect`) and refuses a pending, changed or failed migration; it never applies one |
 | **Deploy order** | `scripts/deploy-app.sh`: Postgres + `migrate`, `docker wait` on its container (not `compose wait`, which misses one that already exited), then `up --no-deps bored`. Do not fold `migrate` back into one `up`: compose would stop the running backend before a failing `migrate` |
-| **Credentials** | the same as the server's: the sovereign-config access URL as the secret file `SOVEREIGN_CONFIG_ACCESS_URL_FILE`, reading `/bored/<env>/server/database/*`. Never a credential in `environment:` (e2e's fixed test password is the one exception) |
-| **Login** | one login, `bored` (the schema owner), for both — the split is card #642 |
+| **Credentials** | its own sovereign-config access URL, the secret file `SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE` (Woodpecker secret `bored_{dev,prod}_migrate_sovereign_access_url`), rooted at `/bored/<env>/migrate`: `database/*` is the owner's login, `server-role/password` what it sets on `bored_app`. The server's URL cannot read that subtree. Never a credential in `environment:` (e2e's fixed test passwords are the one exception) |
+| **Logins** | split (card #642): `migrate` is the schema owner `bored`, a superuser; the server is `bored_app`, created by a migration with read/write on rows, `SELECT` on `_sqlx_migrations`, and nothing over the schema. README § Logins |
 
 - **Every migration works with the release before it** (expand, then contract
   in a later release) and is never edited once applied.
+- **A new table or sequence needs no `GRANT` for the server**: the role's default
+  privileges cover what later migrations create. A migration that adds another *kind*
+  of object the server must use (a function it calls that is not `PUBLIC`, a schema)
+  grants it to `bored_app` itself.
+- **Backend tests run as the server's role.** `db::connect_test` hands back a pool
+  that has done `SET ROLE bored_app`, so every route test also proves the grants are
+  enough. A test that needs the owner — DDL to plant a fault, a role catalogue — takes
+  `db_support::as_owner` on one connection or `connect_test_as_owner`; do not widen
+  the role's grants to make a test's setup pass. `backend/src/tests/server_role.rs`
+  holds what the role must *not* be able to do.
 - **Tests may apply migrations directly** (`db_support::connect_test`, via
   `migrate::migrator()`); the server never may. Keep the tests in
   `backend/src/migrate/tests.rs` — refusal, idempotency, rollback tolerance —

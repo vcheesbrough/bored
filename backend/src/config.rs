@@ -9,7 +9,8 @@
 //!   3. environment overrides under the `BORED__` prefix with a `__` nesting separator.
 //!
 //! Each top-level group is its own self-contained DTO deserialized from its own
-//! sub-branch (`oidc`, `session`, `observability`, `server`, `database`) — there is no umbrella
+//! sub-branch (`oidc`, `session`, `observability`, `server`, `database`, and `migrate`'s
+//! `server-role`) — there is no umbrella
 //! config struct. Every leaf in sovereign-config is text; rich field types (`u16`,
 //! `Option<String>`, …) fold presence + coercion checks into deserialization, and each DTO
 //! additionally implements [`ValidatedConfig`] for the residual checks the type
@@ -129,14 +130,31 @@ pub fn app_version_override() -> Option<String> {
     std::env::var("APP_VERSION").ok().filter(|v| !v.is_empty())
 }
 
+/// The database role the long-running **server** logs in as by default: the
+/// read/write role `backend/migrations/20261128120000_server_role.sql`
+/// creates (card #642). It can read and write rows; it cannot change the
+/// schema. `bored-backend migrate` gives it its password
+/// (`migrate::SERVER_ROLE` is this same name).
+pub const SERVER_DATABASE_USER: &str = "bored_app";
+
+/// The database role **`migrate`** logs in as by default: the schema owner,
+/// which the postgres image creates (`POSTGRES_USER`). Only the one-shot
+/// migrate step holds its password (card #642).
+pub const OWNER_DATABASE_USER: &str = "bored";
+
 /// Assemble the layered `config::Config`.
+///
+/// `default_database_user` is the `database.user` default, the one default
+/// that differs by command: [`SERVER_DATABASE_USER`] for the server,
+/// [`OWNER_DATABASE_USER`] for `migrate` (card #642). A `database/user` leaf
+/// or `BORED__DATABASE__USER` still overrides it, as any default.
 ///
 /// This **blocks** while the sovereign-config source connects and reveals secrets
 /// (on its own dedicated I/O thread), so call it once at startup, before any other
 /// task is scheduled.
-pub fn build_config() -> Result<Config, ConfigError> {
+pub fn build_config(default_database_user: &str) -> Result<Config, ConfigError> {
     let mut builder = Config::builder();
-    builder = apply_defaults(builder)?;
+    builder = apply_defaults(builder, default_database_user)?;
 
     // Both sources are trimmed: whitespace is never meaningful in a config leaf and
     // is silently destructive in at least one place (see `Trimmed`).
@@ -252,6 +270,7 @@ impl config::Source for KebabCaseEnvironment {
 
 fn apply_defaults(
     builder: ConfigBuilder<config::builder::DefaultState>,
+    default_database_user: &str,
 ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
     // Every leaf is text; typed coercion happens at group deserialization.
     // No `oidc.*` / `session.*` defaults — both are absent unless configured,
@@ -266,7 +285,8 @@ fn apply_defaults(
         // that cannot say where its data lives must not start.
         ("database.port", "5432"),
         ("database.name", "bored"),
-        ("database.user", "bored"),
+        // The server's read/write role or `migrate`'s owner (card #642).
+        ("database.user", default_database_user),
     ];
     let mut builder = builder;
     for (key, value) in defaults {
@@ -541,10 +561,19 @@ impl ValidatedConfig for ServerConfig {
 /// #471). Read field by field, as v-note does, rather than as one URL: the
 /// password then needs no escaping and no URL holding it is ever formatted.
 ///
-/// In sovereign-config it lives at `/bored/{env}/server/database/*`; the deploy
-/// renders `POSTGRES_PASSWORD` for the database container from an alias of the
-/// same `password` leaf, so the two can never disagree. `BORED__DATABASE__*`
-/// overrides each field (e2e sets them all).
+/// Each command reads its **own** login from this group, through its own
+/// sovereign-config connection (card #642):
+///
+/// * the server — `/bored/{env}/server/database/*`, the read/write role
+///   ([`SERVER_DATABASE_USER`] unless a `user` leaf says otherwise);
+/// * `migrate` — `/bored/{env}/migrate/database/*`, the schema owner
+///   ([`OWNER_DATABASE_USER`]). The deploy renders `POSTGRES_PASSWORD` for the
+///   database container from an alias of that `password` leaf, so the two can
+///   never disagree.
+///
+/// The server's connection is rooted at `/bored/{env}/server`, so the owner's
+/// password is not something it can read. `BORED__DATABASE__*` overrides each
+/// field (e2e sets what it needs).
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct DatabaseConfig {
@@ -579,6 +608,41 @@ impl ValidatedConfig for DatabaseConfig {
             return Err(ConfigError::invalid("database.port", "must not be 0"));
         }
         Ok(())
+    }
+}
+
+/// `server-role` group — the password `bored-backend migrate` gives the
+/// server's database role (card #642). Read by `migrate` only; the server
+/// never loads this group.
+///
+/// In sovereign-config it is `/bored/{env}/migrate/server-role/password`, an
+/// **alias** of the server's own `/bored/{env}/server/database/password`: the
+/// password `migrate` sets and the one the server logs in with are one value,
+/// so they cannot disagree. `BORED__SERVER_ROLE__PASSWORD` overrides it (e2e,
+/// local development).
+///
+/// Required, with no default and no "skip when absent": a `migrate` that
+/// quietly left the role without a login would be followed by a server that
+/// cannot connect, and one that left an *old* password in place would make a
+/// rotation look done when it was not.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ServerRoleConfig {
+    pub password: String,
+}
+
+/// Manual `Debug` so accidental `{:?}` formatting cannot leak the password.
+impl std::fmt::Debug for ServerRoleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerRoleConfig")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ValidatedConfig for ServerRoleConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        require_non_empty("server-role.password", &self.password)
     }
 }
 

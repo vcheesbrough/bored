@@ -946,15 +946,18 @@ async fn refuse_link_history_on(db: &crate::db::Db, board_id: &str) {
            RETURN NEW; \
          END $$"
     );
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(db).await;
     sqlx::query(sqlx::AssertSqlSafe(function))
-        .execute(db)
+        .execute(&mut owner)
         .await
         .expect("create trigger function");
     sqlx::query(
         "CREATE TRIGGER test_refuse_link_history BEFORE INSERT ON audit_log \
          FOR EACH ROW EXECUTE FUNCTION test_refuse_link_history()",
     )
-    .execute(db)
+    .execute(&mut owner)
     .await
     .expect("create trigger");
 }
@@ -965,8 +968,10 @@ async fn set_refusal(db: &crate::db::Db, on: bool) {
     } else {
         "ALTER TABLE audit_log DISABLE TRIGGER test_refuse_link_history"
     };
+    // The owner's to do, as creating the trigger was.
+    let mut owner = crate::tests::db_support::as_owner(db).await;
     sqlx::query(statement)
-        .execute(db)
+        .execute(&mut owner)
         .await
         .expect("toggle trigger");
 }

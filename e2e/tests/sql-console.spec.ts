@@ -81,6 +81,26 @@ test('the console connects as a non-superuser role', async ({ request }) => {
   expect(isSuper).toBe(false);
 });
 
+test('the backend is connected as the read/write role, not the schema owner', async ({ request }) => {
+  // Card #642. The console is the one place in this rig that can see who is
+  // connected to the database: `pg_stat_activity` shows every session's user
+  // and application name to any role (only the query text is withheld). The
+  // backend names its connections `bored` (backend/src/db.rs), so these rows
+  // are its pool — the login every other spec in this suite ran on.
+  const sessions = await rows(
+    request,
+    'select a.usename, r.rolsuper from pg_stat_activity a ' +
+      "join pg_roles r on r.rolname = a.usename where a.application_name = 'bored'",
+  );
+  // Non-degenerate: the backend holds at least the connection its startup
+  // check opened, so an empty answer would be a broken query, not a pass.
+  expect(sessions.length).toBeGreaterThan(0);
+  for (const [user, isSuper] of sessions) {
+    expect(user).toBe('bored_app');
+    expect(isSuper).toBe(false);
+  }
+});
+
 test('reads work', async ({ request }) => {
   const [[count]] = await rows(request, 'select count(*) from boards');
   expect(Number(count)).toBeGreaterThanOrEqual(0);

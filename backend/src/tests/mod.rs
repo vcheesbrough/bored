@@ -18,6 +18,7 @@ mod logout;
 mod outbound_http;
 mod reorder;
 mod router;
+mod server_role;
 mod sql_console;
 mod sse;
 mod storage;

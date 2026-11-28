@@ -121,6 +121,21 @@ steps:
       - apk add --no-cache jq
       - ./scripts/test-metrics-network-order.sh
 
+  compose-credentials:
+    # The backend and its `migrate` step must each be mounted only their own
+    # sovereign-config access URL, as a file (card #642): that is what keeps
+    # the schema owner's database password out of the long-running backend,
+    # and it is a property of deploy/docker-compose.yml that no test stack
+    # exercises (scripts/test-compose-credentials.sh). Needs only
+    # `docker compose config` — no daemon — like metrics-network-order.
+    when:
+      - event: [push, manual]
+    depends_on: []
+    image: *docker-image
+    commands:
+      - apk add --no-cache jq
+      - ./scripts/test-compose-credentials.sh
+
   code-vitals-workflow-validation:
     # scripts/test-code-vitals-workflow.sh (card #567): .woodpecker/code-vitals.yml
     # records main's commits for code-vitals and must never fail or hold up a
@@ -277,6 +292,7 @@ steps:
       - e2e
       - sql-console-script-validation
       - metrics-network-order
+      - compose-credentials
       - code-vitals-workflow-validation
       - lane-validation
     image: *release-versions-image
@@ -424,6 +440,14 @@ steps:
       # use bored_{dev,prod}_oidc_client_secret directly (unchanged).
       SOVEREIGN_CONFIG_ACCESS_URL_FILE:
         from_secret: bored_dev_sovereign_access_url
+      # `migrate`'s own connection (card #642): read-only, rooted at
+      # /bored/dev/migrate, where the schema owner's database password lives.
+      # Mounted into the migrate container only (deploy/docker-compose.yml);
+      # the backend's URL above cannot read that subtree, so the owner's
+      # password never reaches the long-running server. deploy-app.sh refuses
+      # a deploy where this is missing or is the same URL as the backend's.
+      SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE:
+        from_secret: bored_dev_migrate_sovereign_access_url
       # The *deploy's* credential, not the app's (that is the one above):
       # a read-only connection rooted at /bored/devops, used by `render`
       # below to read the telemetry layer, and stripped by `render` from the
@@ -465,11 +489,12 @@ steps:
       # two disagree (AGENTS.md § Observability).
       #
       # /bored/devops/dev/compose carries POSTGRES_PASSWORD for the database
-      # container — an alias of the backend's own /bored/dev/server/database/
-      # password, so the two cannot disagree (card #471). deploy-app.sh
-      # brings Postgres up, runs the one-shot `migrate` step and waits for it
-      # to exit 0, then replaces the backend, which only checks the schema
-      # (card #640).
+      # container — an alias of the schema owner's password that `migrate`
+      # reads, /bored/dev/migrate/database/password, so the two cannot
+      # disagree (cards #471, #642). deploy-app.sh brings Postgres up, runs
+      # the one-shot `migrate` step and waits for it to exit 0, then replaces
+      # the backend, which only checks the schema (card #640) and logs in as
+      # the read/write role `migrate` has just given its password.
       - |
         export BORED_IMAGE_TAG=$(cat .release-tag) \
           APP_ENV=dev APP_BRANCH=$$CI_COMMIT_BRANCH \
@@ -519,6 +544,10 @@ steps:
       # uses bored_prod_oidc_client_secret directly (unchanged).
       SOVEREIGN_CONFIG_ACCESS_URL_FILE:
         from_secret: bored_prod_sovereign_access_url
+      # `migrate`'s own connection, rooted at /bored/prod/migrate — see
+      # deploy-dev (card #642).
+      SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE:
+        from_secret: bored_prod_migrate_sovereign_access_url
       # The deploy's credential for the telemetry layer — see deploy-dev.
       SOVEREIGN_CONFIG_URL: *devops-url
       # The SQL console, as on dev (see deploy-dev).
