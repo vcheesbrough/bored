@@ -116,6 +116,71 @@ test.describe('card tags', () => {
     await expect(popup).toHaveCount(0);
   });
 
+  // Card #667: typing `#` used to empty the suggestion list, because no stored
+  // tag starts with `#`. The input now shows a fixed `#` prefix and absorbs a
+  // typed one.
+  test('typing # in the + tag input keeps the suggestions and a fixed # prefix', async ({
+    page,
+    request,
+  }) => {
+    const board = await apiCreateBoard(request, `tags-hash-${Date.now()}`);
+    const col = await apiCreateColumn(request, board.name, 'Todo');
+    await apiCreateCard(request, col.id, '# Already tagged', ['backend', 'urgent']);
+    const target = await apiCreateCard(request, col.id, '# Needs a tag');
+
+    await gotoBoardView(page, board.name);
+    await page.locator('.card-item').filter({ hasText: 'Needs a tag' }).click();
+
+    const input = page.locator('.tag-editor .tag-editor-input');
+    const hash = page.locator('.tag-editor .tag-editor-hash');
+    const options = page.locator('.tag-suggestions .tag-suggestion');
+
+    // Idle, the input shows only its `+ tag` hint.
+    await expect(input).toBeVisible();
+    await expect(hash).toHaveCount(0);
+
+    // Focus brings in the fixed `#`.
+    await input.click();
+    await expect(hash).toHaveText('#');
+
+    // A typed `#` is absorbed into that prefix: the box stays empty and the
+    // full list stays up instead of vanishing.
+    await input.pressSequentially('#');
+    await expect(input).toHaveValue('');
+    await expect(options).toHaveText(['#backend', '#urgent']);
+
+    // Typing on narrows as usual, and a pasted `#back` behaves the same.
+    await input.pressSequentially('back');
+    await expect(input).toHaveValue('back');
+    await expect(options).toHaveText(['#backend']);
+    await input.fill('#urg');
+    await expect(input).toHaveValue('urg');
+    await expect(options).toHaveText(['#urgent']);
+
+    // The prefix cannot be deleted: Backspace empties the box, and on an empty
+    // box with no chips there is nothing more to remove.
+    await input.fill('');
+    await input.press('Backspace');
+    await expect(hash).toHaveText('#');
+    await expect(options).toHaveText(['#backend', '#urgent']);
+
+    // The suggestion still commits, and the editor is still responsive after.
+    await input.pressSequentially('#back');
+    await input.press('ArrowDown');
+    await expect(options.first()).toHaveClass(/tag-suggestion-active/);
+    await input.press('Enter');
+    await expect
+      .poll(async () => (await apiGetCard(request, target.id)).tags)
+      .toEqual(['backend']);
+    await expect(page.locator('.tag-editor .tag-chip-label')).toHaveText('#backend');
+    await expect(input).toHaveValue('');
+    await expect(options).toHaveText(['#urgent']);
+
+    // Losing focus drops the prefix again.
+    await input.blur();
+    await expect(hash).toHaveCount(0);
+  });
+
   test('suggests tags already in use on the board', async ({ page, request }) => {
     const board = await apiCreateBoard(request, `tags-suggest-${Date.now()}`);
     const col = await apiCreateColumn(request, board.name, 'Todo');

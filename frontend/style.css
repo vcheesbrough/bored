@@ -1808,6 +1808,27 @@ mark.search-hit {
   width: 120px;
 }
 
+/* Room for the fixed `#` prefix below (card #667). */
+.tag-editor-input.tag-editor-input-hashed {
+  padding-left: 12px;
+}
+
+/* The `#` every tag is shown with, drawn inside the input's left padding as if
+   typed. It ignores the pointer so a click on it still lands in the input, and
+   sits above the input, whose focused background would otherwise cover it. */
+.tag-editor-hash {
+  position: absolute;
+  left: 5px;
+  top: 0;
+  z-index: 1;
+  height: 20px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 20px;
+  pointer-events: none;
+}
+
 /* ── Suggestion popups ───────────────────────────────────────────────────── */
 
 /* One look for both popups: the tag editor's completions and the navbar's
