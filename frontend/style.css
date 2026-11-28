@@ -1813,6 +1813,12 @@ mark.search-hit {
   padding-left: 12px;
 }
 
+/* With the prefix up, the `+ tag` hint would read `#+ tag`; a bare `#` and the
+   caret say the same thing. */
+.tag-editor-input.tag-editor-input-hashed::placeholder {
+  color: transparent;
+}
+
 /* The `#` every tag is shown with, drawn inside the input's left padding as if
    typed. It ignores the pointer so a click on it still lands in the input, and
    sits above the input, whose focused background would otherwise cover it. */

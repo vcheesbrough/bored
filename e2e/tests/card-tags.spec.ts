@@ -139,9 +139,26 @@ test.describe('card tags', () => {
     await expect(input).toBeVisible();
     await expect(hash).toHaveCount(0);
 
-    // Focus brings in the fixed `#`.
+    // Focus brings in the fixed `#`, and the `+ tag` hint steps aside so the
+    // box reads `#`, not `#+ tag`.
+    // `getComputedStyle` cannot be trusted to resolve `::placeholder`, so this
+    // checks the two halves instead: the input carries the hashed class only
+    // while the prefix is up, and that class hides the placeholder.
+    await expect(input).not.toHaveClass(/tag-editor-input-hashed/);
     await input.click();
     await expect(hash).toHaveText('#');
+    await expect(input).toHaveClass(/tag-editor-input-hashed/);
+    const hidesPlaceholder = await page.evaluate(() =>
+      Array.from(document.styleSheets).some((sheet) =>
+        Array.from(sheet.cssRules).some(
+          (rule) =>
+            rule instanceof CSSStyleRule &&
+            rule.selectorText.includes('.tag-editor-input-hashed::placeholder') &&
+            rule.style.color === 'transparent',
+        ),
+      ),
+    );
+    expect(hidesPlaceholder).toBe(true);
 
     // A typed `#` is absorbed into that prefix: the box stays empty and the
     // full list stays up instead of vanishing.
@@ -179,6 +196,18 @@ test.describe('card tags', () => {
     // Losing focus drops the prefix again.
     await input.blur();
     await expect(hash).toHaveCount(0);
+
+    // A tag the server would reject (longer than MAX_TAG_CHARS, 64) is left in
+    // the box after blur, and keeps its `#` there, until it is cleared.
+    const tooLong = 'x'.repeat(65);
+    await input.fill(tooLong);
+    await input.blur();
+    await expect(input).toHaveValue(tooLong);
+    await expect(hash).toHaveText('#');
+    await input.fill('');
+    await input.blur();
+    await expect(hash).toHaveCount(0);
+    expect((await apiGetCard(request, target.id)).tags).toEqual(['backend']);
   });
 
   test('suggests tags already in use on the board', async ({ page, request }) => {
