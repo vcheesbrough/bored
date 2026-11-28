@@ -5,6 +5,7 @@ import {
   apiCreateColumn,
   apiCreateLink,
   apiDeleteCard,
+  apiUpdateCard,
   gotoBoardView,
 } from './helpers';
 
@@ -148,6 +149,84 @@ test.describe('board link graph', () => {
       'true'
     );
     await expect(page.locator('.card-item').first()).toBeHidden();
+
+    await expectAlive(page);
+    expect(panics).toEqual([]);
+  });
+
+  // Card #661: a node shows its card's tags on its top line, left of `#N`,
+  // cut off with an ellipsis when they do not fit, without growing the node.
+  test('a node shows its tags top left, truncated with an ellipsis', async ({ page, request }) => {
+    const { board, columns, cards } = await linkedBoard(request, 'graph-tags');
+    const short = await apiCreateCard(request, columns.doing.id, '# Short tags', ['bug', 'ui']);
+    // Far wider than a node: every tag is the 64-character maximum.
+    const longTags = ['a', 'b', 'c'].map((c) => `${c}-${'x'.repeat(62)}`);
+    const long = await apiCreateCard(request, columns.doing.id, '# Long tags', longTags);
+    const panics = watchForPanics(page);
+    await gotoGraph(page, board.name);
+    await expect(page.locator('.graph-node')).toHaveCount(7);
+
+    // Every tag, `#`-prefixed, in the card's order.
+    await expect(node(page, short.number).locator('.graph-node-tag')).toHaveText(['#bug', '#ui']);
+    // An untagged card has no tags line at all.
+    await expect(node(page, cards.active.number).locator('.graph-node-tags')).toHaveCount(0);
+
+    // Top left: the tags start at the node's left padding, share the top line
+    // with the number, end before it, and sit above the title.
+    for (const card of [short, long]) {
+      const n = node(page, card.number);
+      const box = (await n.boundingBox())!;
+      const tags = (await n.locator('.graph-node-tags').boundingBox())!;
+      const number = (await n.locator('.graph-node-number').boundingBox())!;
+      const title = (await n.locator('.graph-node-title').boundingBox())!;
+      expect(tags.x - box.x).toBeLessThanOrEqual(10);
+      expect(Math.abs(tags.y - number.y)).toBeLessThanOrEqual(1);
+      expect(tags.x + tags.width).toBeLessThanOrEqual(number.x);
+      expect(tags.y + tags.height).toBeLessThanOrEqual(title.y);
+      // The number keeps the right edge, as on an untagged node.
+      expect(box.x + box.width - (number.x + number.width)).toBeLessThanOrEqual(10);
+    }
+
+    // The long tags are cut off with an ellipsis rather than wrapping or
+    // pushing the number out; the short ones fit whole.
+    const overflow = (locator: Locator) =>
+      locator.evaluate((el) => ({
+        clipped: el.scrollWidth > el.clientWidth,
+        ellipsis: getComputedStyle(el).textOverflow,
+        nowrap: getComputedStyle(el).whiteSpace,
+      }));
+    expect(await overflow(node(page, long.number).locator('.graph-node-tags'))).toEqual({
+      clipped: true,
+      ellipsis: 'ellipsis',
+      nowrap: 'nowrap',
+    });
+    expect((await overflow(node(page, short.number).locator('.graph-node-tags'))).clipped).toBe(
+      false
+    );
+    // The node keeps the layout's height whatever its tags.
+    const untaggedBox = (await node(page, cards.active.number).boundingBox())!;
+    const longBox = (await node(page, long.number).boundingBox())!;
+    expect(longBox.height).toEqual(untaggedBox.height);
+    // The tags cut off are still readable in the node's hover text.
+    await expect(node(page, long.number)).toHaveAttribute(
+      'title',
+      `#${long.number} Long tags\n${longTags.map((t) => `#${t}`).join(' ')}`
+    );
+
+    // A `#tag` search highlights the tag that kept the node.
+    await page.locator('.navbar-search-input').fill('#bu');
+    await expect(page.locator('.graph-node')).toHaveCount(1);
+    await expect(node(page, short.number).locator('.graph-node-tag-hit')).toHaveText('#bug');
+    await page.locator('.navbar-search-clear').click();
+    await expect(page.locator('.graph-node-tag-hit')).toHaveCount(0);
+
+    // Tags edited elsewhere show without a reload.
+    await apiUpdateCard(request, cards.active.id, { tags: ['fresh'] });
+    await expect(node(page, cards.active.number).locator('.graph-node-tag')).toHaveText([
+      '#fresh',
+    ]);
+    await apiUpdateCard(request, short.id, { tags: [] });
+    await expect(node(page, short.number).locator('.graph-node-tags')).toHaveCount(0);
 
     await expectAlive(page);
     expect(panics).toEqual([]);

@@ -31,6 +31,12 @@
 //! `search::card_matches_query` are drawn, and a line is drawn only when both
 //! of its cards are. The filter is applied *after* the layout, to the finished
 //! picture — see [`keep_matches`] for why.
+//!
+//! **Tags (card #661).** A node shows its card's tags on its top line, left of
+//! the `#N`, on one line that ends in an ellipsis when they do not fit — see
+//! [`graph_node`]. A tag matched by a `#tag` search term is highlighted, as
+//! text mode's chips are. Tags are not a layout input, so editing them redraws
+//! the node without laying the graph out again.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -45,7 +51,7 @@ use super::BoardMode;
 use super::layout::{ColumnInput, Layout, LinkInput, Params, layout};
 use crate::collapsed::CollapsedColumns;
 use crate::links::BoardLinkIndex;
-use crate::search::{BoardCardIndex, BoardSearchQuery, card_matches_query};
+use crate::search::{BoardCardIndex, BoardSearchQuery, card_matches_query, query_matches_tag};
 
 /// Where the browser put the column headers, in px from the header row's left
 /// edge: `(column id, left, width)` in on-screen order.
@@ -68,12 +74,17 @@ struct Band {
 
 /// One card's node, ready to draw. Positions are whole pixels so the struct
 /// can be `Eq + Hash` and serve as its own key in a `<For>`: a node whose
-/// position, number or title changes is re-created, the rest are left alone.
+/// position, number, title or tags change is re-created, the rest are left
+/// alone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct NodeView {
     card_id: String,
     number: u32,
     title: String,
+    /// The card's tags, in the card's own order (card #661). All of them —
+    /// the node's CSS cuts the line off with an ellipsis where it runs out of
+    /// room, and the hover text ([`node_tooltip`]) lists every one.
+    tags: Vec<String>,
     href: String,
     x: i32,
     y: i32,
@@ -533,8 +544,8 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
         // Every card the layout is given (those of expanded columns), for the
         // search to test once the loop is done.
         let mut drawn_cards: Vec<shared::Card> = Vec::new();
-        // Card id → (number, title), to dress the layout's bare ids.
-        let mut card_info: std::collections::HashMap<String, (u32, String)> =
+        // Card id → (number, title, tags), to dress the layout's bare ids.
+        let mut card_info: std::collections::HashMap<String, (u32, String, Vec<String>)> =
             std::collections::HashMap::new();
 
         for column_signal in columns.get() {
@@ -570,6 +581,9 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
                     (
                         card.number,
                         shared::history::summary::card_title_from_body(&card.body),
+                        // Cloned: `cards` is moved into `drawn_cards` below,
+                        // for the search, so it cannot give its tags away.
+                        card.tags.clone(),
                     ),
                 );
             }
@@ -606,11 +620,12 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
             .nodes
             .iter()
             .filter_map(|node| {
-                let (number, title) = card_info.get(&node.card_id)?.clone();
+                let (number, title, tags) = card_info.get(&node.card_id)?.clone();
                 Some(NodeView {
                     card_id: node.card_id.clone(),
                     number,
                     title,
+                    tags,
                     href: BoardMode::Graph.card_path(&slug, number),
                     x: node.rect.x.round() as i32,
                     y: node.rect.y.round() as i32,
@@ -789,7 +804,7 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
                     each=move || model.try_with(|m| m.items.clone()).unwrap_or_default()
                     key=|item| item.clone()
                     children=move |item| match item {
-                        Focusable::Node(node) => graph_node(node),
+                        Focusable::Node(node) => graph_node(node, search_query),
                         Focusable::Reason(edge) => reason_badge(edge, tips_dismissed),
                     }
                 />
@@ -799,22 +814,82 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
     .into_any()
 }
 
+/// A node's hover text and accessible name: `#N title`, and — when the card
+/// has tags — every tag on a second line, `#`-prefixed as the search box
+/// writes them.
+///
+/// The node itself shows the tags on one line that may end in an ellipsis
+/// (card #661), so this is where a reader finds the ones cut off. It is also
+/// the link's `aria-label`, so a screen reader hears the number and title
+/// first and the tags after, rather than the tags first as they sit on
+/// screen.
+fn node_label(number: u32, title: &str, tags: &[String]) -> String {
+    let mut label = format!("#{number} {title}");
+    if !tags.is_empty() {
+        // `\n`: the browser's `title` tooltip breaks the line there; an
+        // accessible name collapses it to a space.
+        label.push('\n');
+        let hashed: Vec<String> = tags.iter().map(|tag| format!("#{tag}")).collect();
+        label.push_str(&hashed.join(" "));
+    }
+    label
+}
+
 /// One card's node: a plain link, which the router turns into an in-app
 /// navigation to `?card=N` — opening the card's modal over the graph.
-fn graph_node(node: NodeView) -> AnyView {
-    let label = format!("#{} {}", node.number, node.title);
+///
+/// Its top line holds the card's tags on the left and `#N` on the right; the
+/// title fills the two lines below. The tags never wrap and never push the
+/// number off the node: their span takes whatever room the number leaves and
+/// ends in an ellipsis when they need more (`.graph-node-tags` in
+/// `style.css`). The node keeps the layout's fixed height either way — a
+/// card with no tags simply has nothing left of its number.
+///
+/// `search_query` is the navbar search's text: a tag that a `#tag` term in
+/// it matches is highlighted, the way text mode's tag chips are, so a node
+/// left on screen by a tag search shows why.
+fn graph_node(node: NodeView, search_query: RwSignal<String>) -> AnyView {
+    let label = node_label(node.number, &node.title, &node.tags);
+    // `None` for an untagged card, so it renders no empty tags span at all.
+    let tags = (!node.tags.is_empty()).then(|| {
+        let chips = node
+            .tags
+            .iter()
+            .map(|tag| {
+                // Each chip's highlight closure owns its own copy of the tag.
+                let matched = tag.clone();
+                view! {
+                    <span
+                        class="graph-node-tag"
+                        class:graph-node-tag-hit=move || {
+                            // `try_get`: the closure can run while the graph
+                            // unmounts, after the signal is gone.
+                            query_matches_tag(&matched, &search_query.try_get().unwrap_or_default())
+                        }
+                    >
+                        {format!("#{tag}")}
+                    </span>
+                }
+            })
+            .collect_view();
+        view! { <span class="graph-node-tags">{chips}</span> }
+    });
     view! {
         <a
             class="graph-node"
             href=node.href.clone()
             data-card-number=node.number
-            title=label
+            title=label.clone()
+            aria-label=label
             style:left=px(node.x)
             style:top=px(node.y)
             style:width=px(node.w)
             style:height=px(node.h)
         >
-            <span class="graph-node-number">{format!("#{}", node.number)}</span>
+            <span class="graph-node-head">
+                {tags}
+                <span class="graph-node-number">{format!("#{}", node.number)}</span>
+            </span>
             <span class="graph-node-title">{node.title.clone()}</span>
         </a>
     }
@@ -885,7 +960,7 @@ mod tests {
 
     use super::{
         EdgeView, Focusable, LayoutCache, NodeView, TipAlign, column_input, keep_matches,
-        link_inputs, search_matches, tab_order, tooltip_placement,
+        link_inputs, node_label, search_matches, tab_order, tooltip_placement,
     };
     use crate::graph::layout::{ColumnInput, EdgeLine, Layout, LinkInput, NodeBox, Rect};
 
@@ -1162,6 +1237,51 @@ mod tests {
         assert!(none.nodes.is_empty() && none.edges.is_empty());
     }
 
+    // ── Node labels and tags (card #661) ───────────────────────────────────
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_untagged_nodes_label_is_its_number_and_title() {
+        assert_eq!(node_label(42, "Ship it", &[]), "#42 Ship it");
+    }
+
+    #[test]
+    fn a_tagged_nodes_label_lists_every_tag_on_a_second_line() {
+        // In the card's own order, `#`-prefixed, however many there are —
+        // the label is where tags the node cut off can still be read.
+        assert_eq!(
+            node_label(7, "Graph view", &tags(&["feature", "graph", "ui"])),
+            "#7 Graph view\n#feature #graph #ui"
+        );
+        assert_eq!(node_label(3, "Fix", &tags(&["bug"])), "#3 Fix\n#bug");
+    }
+
+    #[test]
+    fn a_tag_edit_changes_the_node_but_not_the_layout() {
+        // A node is its own `<For>` key, so a tag edit must make it unequal
+        // to the old one or the node on screen would keep the old tags…
+        let before = node_view(1);
+        let after = NodeView {
+            tags: tags(&["urgent"]),
+            ..node_view(1)
+        };
+        assert_ne!(before, after);
+        // …while the layout's input for the same card is unchanged, so the
+        // edit costs no new layout (see `LayoutCache`).
+        let untagged = [card("a", 1, "# A")];
+        let tagged_card = [shared::Card {
+            tags: tags(&["urgent"]),
+            ..card("a", 1, "# A")
+        }];
+        assert_eq!(
+            column_input(0.0, 474.0, false, &untagged),
+            column_input(0.0, 474.0, false, &tagged_card)
+        );
+    }
+
     // ── Keyboard order ─────────────────────────────────────────────────────
 
     fn node_view(number: u32) -> NodeView {
@@ -1169,6 +1289,7 @@ mod tests {
             card_id: format!("c{number}"),
             number,
             title: String::new(),
+            tags: Vec::new(),
             href: String::new(),
             x: 0,
             y: 0,

@@ -2515,7 +2515,10 @@ mark.search-hit {
   transform: none;
 }
 
-/* A card: `#N` top right, then its title, clamped to two lines. */
+/* A card: its tags top left and `#N` top right on one line, then its title,
+   clamped to two lines. The node's height is the layout's fixed `node_h`
+   (58px), which is exactly this: 12px top line + 2px gap + two 16px title
+   lines, inside 5px padding and a 1px border. */
 .graph-node {
   position: absolute;
   display: flex;
@@ -2538,12 +2541,52 @@ mark.search-hit {
   outline: none;
 }
 
+/* The top line (card #661): tags, then the number pushed to the right edge.
+   `min-width: 0` lets the line be narrower than its content, so the tags can
+   shrink below their natural width instead of overflowing the node. */
+.graph-node-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  height: 12px;
+}
+
 .graph-node-number {
-  align-self: flex-end;
+  flex: none;
+  margin-left: auto;
   color: var(--yellow);
   font-family: var(--mono);
   font-size: 10px;
   line-height: 12px;
+}
+
+/* The tags take the room the number leaves, on one line, and end in an
+   ellipsis when they need more. The tags inside are plain inline spans, not
+   inline-blocks, so the ellipsis can cut mid-tag rather than dropping whole
+   tags. The full list is in the node's hover text. */
+.graph-node-tags {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.graph-node-tag + .graph-node-tag {
+  margin-left: 4px;
+}
+
+/* A tag matched by a `#tag` search term, as `.tag-chip-hit` in text mode. */
+.graph-node-tag.graph-node-tag-hit {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--yellow);
+  color: var(--on-yellow);
 }
 
 .graph-node-title {
