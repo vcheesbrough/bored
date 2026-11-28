@@ -2242,13 +2242,15 @@ mark.search-hit {
   outline-offset: 1px;
 }
 
+/* The toggle's icon: three cards and two links, all outline only — the
+   cards are never filled, so the lines read as links between them. */
+.graph-toggle-icon rect,
 .graph-toggle-icon line {
+  fill: none;
   stroke: currentColor;
   stroke-width: 1.5;
-}
-
-.graph-toggle-icon circle {
-  fill: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .graph-switch {

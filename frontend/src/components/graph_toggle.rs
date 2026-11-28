@@ -45,7 +45,27 @@ pub fn GraphToggle(board_slug: RwSignal<String>) -> AnyView {
             title=move || if in_graph() { "Show the board as cards" } else { "Show the board's links as a graph" }
             on:click=flip
         >
-            // Three nodes joined by two lines: one card leading to two.
+            // The graph mode's own picture, in miniature: three equal cards,
+            // one leading to two, drawn as outlines (`style.css`).
+            //
+            // Geometry, in the 18×18 viewBox. Each card is 6.5 × 4.1, so its
+            // centre is (x + 3.25, y + 2.05): the top card's centre is
+            // (9, 4.67) and the bottom two's are (4, 13.33) and (14, 13.33).
+            // Those three points are 10 apart in every direction — the
+            // bottom pair 14 − 4 = 10, and each slanted side √(5² + 8.66²) =
+            // 10, because 8.66 is 10 × √3⁄2, the height of an equilateral
+            // triangle of side 10 — so the icon is balanced however it is
+            // read.
+            //
+            // Each line runs along the axis from the top card's centre to a
+            // bottom card's centre, trimmed where that axis leaves the cards:
+            // it starts at the top card's bottom edge (y = 2.62 + 4.1 = 6.72)
+            // and ends at the bottom card's top edge (y = 11.28). That is how
+            // the graph itself draws a link — centre to centre, clipped to
+            // the cards' borders (`graph::layout::clipped_segment`). Along the
+            // left axis, x falls 5 for every 8.66 of y, so at y = 6.72 it is
+            // 9 − 5 × (6.72 − 4.67) ⁄ 8.66 ≈ 7.82, and at y = 11.28 ≈ 5.18;
+            // the right line is the mirror image about x = 9.
             <svg
                 class="graph-toggle-icon"
                 width="18"
@@ -53,11 +73,11 @@ pub fn GraphToggle(board_slug: RwSignal<String>) -> AnyView {
                 viewBox="0 0 18 18"
                 aria-hidden="true"
             >
-                <line x1="9" y1="5" x2="4.5" y2="13" />
-                <line x1="9" y1="5" x2="13.5" y2="13" />
-                <circle cx="9" cy="4" r="2.4" />
-                <circle cx="4" cy="14" r="2.4" />
-                <circle cx="14" cy="14" r="2.4" />
+                <rect x="5.75" y="2.62" width="6.5" height="4.1" rx="1.1" />
+                <rect x="0.75" y="11.28" width="6.5" height="4.1" rx="1.1" />
+                <rect x="10.75" y="11.28" width="6.5" height="4.1" rx="1.1" />
+                <line x1="7.82" y1="6.72" x2="5.18" y2="11.28" />
+                <line x1="10.18" y1="6.72" x2="12.82" y2="11.28" />
             </svg>
             <span class="graph-switch" aria-hidden="true">
                 <span class="graph-switch-thumb"></span>
