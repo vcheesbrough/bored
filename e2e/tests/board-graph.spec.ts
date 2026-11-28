@@ -510,6 +510,99 @@ test.describe('board link graph', () => {
     expect(panics).toEqual([]);
   });
 
+  // Card #662: the navbar search filters the graph as it filters text mode —
+  // the same matcher, so text, `#N` (the card and its direct neighbours) and
+  // `#tag` queries keep the same cards. A line stays only while both of its
+  // cards do. The layout does not move while filtering.
+  test('the search filters the graph like text mode, and clearing it restores everything', async ({
+    page,
+    request,
+  }) => {
+    const { board, columns, cards, links } = await linkedBoard(request, 'graph-search');
+    const tagged = await apiCreateCard(request, columns.done.id, '# Tagged one', ['urgent']);
+    const panics = watchForPanics(page);
+    await gotoGraph(page, board.name);
+    await expect(page.locator('.graph-node')).toHaveCount(6);
+    await expect(page.locator('.graph-edge')).toHaveCount(3);
+    const search = page.locator('.navbar-search-input');
+    const reasonBadge = page.locator(`.graph-edge-reason[data-link-id="${links.nextToLater.id}"]`);
+    await expect(reasonBadge).toHaveCount(1);
+    const activeBefore = (await node(page, cards.active.number).boundingBox())!;
+
+    // Plain text: only the bodies that match. "work" is in every title but
+    // "Loose end" and "Tagged one", and all three links join two "work"
+    // cards, so they all stay.
+    await search.fill('work');
+    await expect(page.locator('.graph-node')).toHaveCount(4);
+    for (const card of [cards.later, cards.next, cards.active, cards.shipped]) {
+      await expect(node(page, card.number)).toBeVisible();
+    }
+    await expect(node(page, cards.loose.number)).toHaveCount(0);
+    await expect(node(page, tagged.number)).toHaveCount(0);
+    await expect(page.locator('.graph-edge')).toHaveCount(3);
+    // The surviving nodes have not moved.
+    expect(await node(page, cards.active.number).boundingBox()).toEqual(activeBefore);
+
+    // Narrower: one card, and so no lines — each of its links has lost its
+    // other end.
+    await search.fill('shipped');
+    await expect(page.locator('.graph-node')).toHaveCount(1);
+    await expect(node(page, cards.shipped.number)).toBeVisible();
+    await expect(page.locator('.graph-edge')).toHaveCount(0);
+    await expect(reasonBadge).toHaveCount(0);
+
+    // `#N` keeps the card and the cards directly linked to it, as in text
+    // mode: `active` sits between `shipped` and `next`. `later` is two hops
+    // away, so the next → later line (and its reason badge) goes.
+    await search.fill(`#${cards.active.number}`);
+    await expect(page.locator('.graph-node')).toHaveCount(3);
+    for (const card of [cards.shipped, cards.active, cards.next]) {
+      await expect(node(page, card.number)).toBeVisible();
+    }
+    await expect(page.locator('.graph-edge')).toHaveCount(2);
+    await expect(edge(page, cards.shipped.number, cards.active.number)).toHaveCount(1);
+    await expect(edge(page, cards.active.number, cards.next.number)).toHaveCount(1);
+    await expect(edge(page, cards.next.number, cards.later.number)).toHaveCount(0);
+    await expect(reasonBadge).toHaveCount(0);
+    expect(await node(page, cards.active.number).boundingBox()).toEqual(activeBefore);
+
+    // `#tag` keeps the tagged cards.
+    await search.fill('#urgent');
+    await expect(page.locator('.graph-node')).toHaveCount(1);
+    await expect(node(page, tagged.number)).toBeVisible();
+
+    // Nothing matches: nothing is drawn.
+    await search.fill('no card says this');
+    await expect(page.locator('.graph-node')).toHaveCount(0);
+    await expect(page.locator('.graph-edge')).toHaveCount(0);
+
+    // The filter follows the board live: a matching card created elsewhere
+    // appears while the search stands.
+    await search.fill('work');
+    await expect(page.locator('.graph-node')).toHaveCount(4);
+    const more = await apiCreateCard(request, columns.doing.id, '# More work');
+    await expect(node(page, more.number)).toBeVisible();
+    await expect(page.locator('.graph-node')).toHaveCount(5);
+
+    // Clearing restores the whole graph, reason badge included.
+    await page.locator('.navbar-search-clear').click();
+    await expect(search).toHaveValue('');
+    await expect(page.locator('.graph-node')).toHaveCount(7);
+    await expect(page.locator('.graph-edge')).toHaveCount(3);
+    await expect(reasonBadge).toHaveCount(1);
+
+    // Text mode agrees with the graph on the same query.
+    await search.fill(`#${cards.active.number}`);
+    await expect(page.locator('.graph-node')).toHaveCount(3);
+    await page.getByRole('switch', { name: 'Graph view' }).click();
+    await expect(page).toHaveURL(new RegExp(`/boards/${board.name}(\\?.*)?$`));
+    await expect(page.locator('.card-item')).toHaveCount(3);
+    await search.fill('');
+
+    await expectAlive(page);
+    expect(panics).toEqual([]);
+  });
+
   test('collapsing a column hides its nodes and their edges', async ({ page, request }) => {
     const { board, cards } = await linkedBoard(request, 'graph-collapse');
     const panics = watchForPanics(page);

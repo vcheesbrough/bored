@@ -25,7 +25,14 @@
 //! The graph is read-only: no drag, no inline edit, no link editing. Clicking a
 //! node opens the ordinary card modal, which edits as normal, and whatever it
 //! changes flows back here through the same signals.
+//!
+//! **Search (card #662).** The navbar search filters the graph exactly as it
+//! filters text mode: with a non-empty query only the cards that pass
+//! `search::card_matches_query` are drawn, and a line is drawn only when both
+//! of its cards are. The filter is applied *after* the layout, to the finished
+//! picture — see [`keep_matches`] for why.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,7 +45,7 @@ use super::BoardMode;
 use super::layout::{ColumnInput, Layout, LinkInput, Params, layout};
 use crate::collapsed::CollapsedColumns;
 use crate::links::BoardLinkIndex;
-use crate::search::BoardCardIndex;
+use crate::search::{BoardCardIndex, BoardSearchQuery, card_matches_query};
 
 /// Where the browser put the column headers, in px from the header row's left
 /// edge: `(column id, left, width)` in on-screen order.
@@ -255,6 +262,68 @@ fn link_inputs(links: &[shared::CardLink]) -> Vec<LinkInput> {
         .collect()
 }
 
+/// The ids of the cards the navbar search leaves on screen, or `None` when the
+/// search is blank and every card stays.
+///
+/// The test is `search::card_matches_query` itself — the very function text
+/// mode's columns filter with — so a `#42` term keeps card 42 and the cards
+/// directly linked to it, a `#tag` term keeps the cards with that tag, and
+/// plain text matches the body, all exactly as in text mode. `links` is the
+/// board's whole link list, which only the `#42` kind of term consults.
+///
+/// Text mode's other rule, the expanded-card pin (`search::card_is_visible`),
+/// has no counterpart here: graph mode never expands a card inline — a node
+/// opens the card modal, which does not depend on the node being drawn.
+///
+/// `None` rather than a set of every id for a blank query, so the common case
+/// (no search) builds no set at all.
+fn search_matches<'a>(
+    cards: impl IntoIterator<Item = &'a shared::Card>,
+    query: &str,
+    links: &[shared::CardLink],
+) -> Option<HashSet<String>> {
+    // `card_matches_query` trims too; checking here lets a blank query (or
+    // one of nothing but spaces) skip the set altogether.
+    if query.trim().is_empty() {
+        return None;
+    }
+    Some(
+        cards
+            .into_iter()
+            .filter(|card| card_matches_query(card, query, links))
+            .map(|card| card.id.clone())
+            .collect(),
+    )
+}
+
+/// The finished layout with only the search's matches left in it: a node
+/// stays when its card matches, a line only when the cards at *both* its ends
+/// do. `None` (a blank search) leaves the layout as it is.
+///
+/// **Why after the layout, not before.** Filtering the cards *before* laying
+/// them out would close up the gaps, as text mode's columns do — but every
+/// keystroke would then hand the layout new inputs, so it would search again
+/// (up to tens of ms in the browser, see [`LayoutCache`]) and the remaining
+/// nodes would jump about as the user types. Laid out from the whole board,
+/// the layout's inputs do not change while typing, the cache answers every
+/// keystroke, and each match stays exactly where it was. The height is kept
+/// for the same reason: the canvas does not resize under the user's scroll
+/// position as matches come and go.
+fn keep_matches(mut laid_out: Layout, matches: Option<&HashSet<String>>) -> Layout {
+    let Some(matches) = matches else {
+        return laid_out;
+    };
+    // `retain` filters in place, keeping the layout's own order — which is
+    // the reading order `tab_order` relies on.
+    laid_out
+        .nodes
+        .retain(|node| matches.contains(&node.card_id));
+    laid_out
+        .edges
+        .retain(|edge| matches.contains(&edge.predecessor) && matches.contains(&edge.successor));
+    laid_out
+}
+
 /// How long the header row must stop resizing before the graph re-measures
 /// it, in ms. A window drag fires the `ResizeObserver` every frame, and
 /// laying the graph out on every one would spend the search's budget sixty
@@ -315,6 +384,8 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
     let card_index = expect_context::<BoardCardIndex>();
     let link_index = expect_context::<BoardLinkIndex>();
     let collapsed_columns = expect_context::<CollapsedColumns>();
+    // The navbar search box's text — the same signal text mode filters on.
+    let search_query = expect_context::<BoardSearchQuery>().0;
 
     let measured: RwSignal<Measured> = RwSignal::new(Measured::default());
     let body_ref = NodeRef::<leptos::html::Div>::new();
@@ -451,9 +522,17 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
         let entries = card_index.0.get();
         let links = link_index.links.get();
         let slug = board_slug.get();
+        // Tracked, so typing in the navbar search re-filters the picture. The
+        // layout's inputs do not include it, so a keystroke is a layout-cache
+        // hit (see `keep_matches`): the cost per keystroke is the matcher over
+        // the drawn cards, the same work text mode's columns do.
+        let query = search_query.get();
 
         let mut inputs: Vec<ColumnInput> = Vec::new();
         let mut bands: Vec<Band> = Vec::new();
+        // Every card the layout is given (those of expanded columns), for the
+        // search to test once the loop is done.
+        let mut drawn_cards: Vec<shared::Card> = Vec::new();
         // Card id → (number, title), to dress the layout's bare ids.
         let mut card_info: std::collections::HashMap<String, (u32, String)> =
             std::collections::HashMap::new();
@@ -502,7 +581,12 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
                 collapsed: is_collapsed,
             });
             inputs.push(column_input(*left, *width, is_collapsed, &cards));
+            // Moved, not cloned: this column's cards are finished with.
+            drawn_cards.extend(cards);
         }
+
+        // `None` for a blank search: everything is drawn.
+        let matches = search_matches(&drawn_cards, &query, &links);
 
         // `try_update_value` (the view may be unmounting) runs the closure on
         // the stored cache, which needs `&mut` to remember a new layout.
@@ -515,6 +599,8 @@ pub fn GraphView(header_row: NodeRef<leptos::html::Div>, board_slug: RwSignal<St
                     .0
             })
             .unwrap_or_default();
+        // The search's filter, on the finished picture — positions untouched.
+        let laid_out = keep_matches(laid_out, matches.as_ref());
 
         let nodes: Vec<NodeView> = laid_out
             .nodes
@@ -795,11 +881,13 @@ fn reason_badge(edge: EdgeView, tips_dismissed: RwSignal<bool>) -> AnyView {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
-        EdgeView, Focusable, LayoutCache, NodeView, TipAlign, column_input, link_inputs, tab_order,
-        tooltip_placement,
+        EdgeView, Focusable, LayoutCache, NodeView, TipAlign, column_input, keep_matches,
+        link_inputs, search_matches, tab_order, tooltip_placement,
     };
-    use crate::graph::layout::{ColumnInput, Layout, LinkInput};
+    use crate::graph::layout::{ColumnInput, EdgeLine, Layout, LinkInput, NodeBox, Rect};
 
     // ── Reason tooltip placement ───────────────────────────────────────────
     //
@@ -911,6 +999,167 @@ mod tests {
         assert!(!through(&mut cache, column(500.0, true), linked.clone()));
         // And nothing changes: a hit again.
         assert!(through(&mut cache, column(500.0, true), linked));
+    }
+
+    // ── Search (card #662) ─────────────────────────────────────────────────
+    //
+    // Every expected set below is written out by hand from the card's rules
+    // — never computed with `card_matches_query`, which would make the test
+    // agree with whatever the matcher does.
+
+    /// A card with tags, for the `#tag` cases.
+    fn tagged(id: &str, number: u32, body: &str, tags: &[&str]) -> shared::Card {
+        shared::Card {
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..card(id, number, body)
+        }
+    }
+
+    /// A link between two cards *by number* — what the `#N` arm of the
+    /// matcher reads (`card_link` leaves the numbers at 0).
+    fn numbered_link(from: (&str, u32), to: (&str, u32)) -> shared::CardLink {
+        shared::CardLink {
+            predecessor_number: from.1,
+            successor_number: to.1,
+            ..card_link(&format!("{}-{}", from.0, to.0), from.0, to.0, None)
+        }
+    }
+
+    /// The board the search tests run against: 1 → 2 → 3 linked in a
+    /// chain, and 4 on its own with a tag.
+    fn search_board() -> (Vec<shared::Card>, Vec<shared::CardLink>) {
+        let cards = vec![
+            card("a", 1, "# Write the parser"),
+            card("b", 2, "# Ship the release"),
+            card("c", 3, "# Announce the release"),
+            tagged("d", 4, "# Fix the flaky test", &["bug"]),
+        ];
+        let links = vec![
+            numbered_link(("a", 1), ("b", 2)),
+            numbered_link(("b", 2), ("c", 3)),
+        ];
+        (cards, links)
+    }
+
+    /// The ids `search_matches` keeps, sorted so sets compare as lists.
+    fn matched(query: &str) -> Option<Vec<String>> {
+        let (cards, links) = search_board();
+        search_matches(&cards, query, &links).map(|set| {
+            let mut ids: Vec<String> = set.into_iter().collect();
+            ids.sort();
+            ids
+        })
+    }
+
+    fn ids(list: &[&str]) -> Option<Vec<String>> {
+        Some(list.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn a_blank_search_keeps_every_card() {
+        assert_eq!(matched(""), None);
+        // Only spaces is blank too, as in text mode.
+        assert_eq!(matched("   "), None);
+    }
+
+    #[test]
+    fn a_text_search_keeps_the_cards_whose_body_matches() {
+        assert_eq!(matched("release"), ids(&["b", "c"]));
+        assert_eq!(matched("parser"), ids(&["a"]));
+        // Nothing matches: nothing is drawn (not "everything").
+        assert_eq!(matched("nowhere"), ids(&[]));
+    }
+
+    #[test]
+    fn a_card_number_search_keeps_the_card_and_its_direct_neighbours() {
+        // #2 is linked to both 1 and 3.
+        assert_eq!(matched("#2"), ids(&["a", "b", "c"]));
+        // #1 reaches 2 but not 3, which is two hops away.
+        assert_eq!(matched("#1"), ids(&["a", "b"]));
+        // #4 has no links: just itself.
+        assert_eq!(matched("#4"), ids(&["d"]));
+    }
+
+    #[test]
+    fn a_tag_search_keeps_the_tagged_cards() {
+        assert_eq!(matched("#bug"), ids(&["d"]));
+        // Tags match by prefix, ignoring case, as in text mode.
+        assert_eq!(matched("#BU"), ids(&["d"]));
+    }
+
+    /// A layout of the search board's four cards and two links, laid out by
+    /// hand: the positions only need to be distinct, so a test can see they
+    /// come through the filter unchanged.
+    fn search_layout() -> Layout {
+        let node = |id: &str, y: f64| NodeBox {
+            card_id: id.to_string(),
+            column: 0,
+            rect: Rect {
+                x: 10.0,
+                y,
+                w: 100.0,
+                h: 40.0,
+            },
+        };
+        let edge = |from: &str, to: &str| EdgeLine {
+            link_id: format!("{from}-{to}"),
+            predecessor: from.to_string(),
+            successor: to.to_string(),
+            from: (0.0, 0.0),
+            to: (0.0, 0.0),
+            label_at: (0.0, 0.0),
+        };
+        Layout {
+            nodes: vec![
+                node("a", 0.0),
+                node("b", 60.0),
+                node("c", 120.0),
+                node("d", 180.0),
+            ],
+            edges: vec![edge("a", "b"), edge("b", "c")],
+            height: 240.0,
+        }
+    }
+
+    fn set(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_search_leaves_the_layout_untouched() {
+        assert_eq!(keep_matches(search_layout(), None), search_layout());
+    }
+
+    #[test]
+    fn the_filter_keeps_matching_nodes_where_they_were() {
+        let kept = keep_matches(search_layout(), Some(&set(&["b", "d"])));
+        let nodes: Vec<(&str, f64)> = kept
+            .nodes
+            .iter()
+            .map(|n| (n.card_id.as_str(), n.rect.y))
+            .collect();
+        // Same positions as before the filter, in the same order: the
+        // layout stays put while the user types.
+        assert_eq!(nodes, [("b", 60.0), ("d", 180.0)]);
+        // The canvas does not shrink either.
+        assert_eq!(kept.height, 240.0);
+    }
+
+    #[test]
+    fn a_line_stays_only_when_both_of_its_cards_match() {
+        // a and b match: a → b stays; b → c loses c, so it goes.
+        let kept = keep_matches(search_layout(), Some(&set(&["a", "b"])));
+        let lines: Vec<&str> = kept.edges.iter().map(|e| e.link_id.as_str()).collect();
+        assert_eq!(lines, ["a-b"]);
+        // One end only, either way round: no lines at all.
+        assert!(
+            keep_matches(search_layout(), Some(&set(&["b"])))
+                .edges
+                .is_empty()
+        );
+        // Nothing matches: an empty picture.
+        let none = keep_matches(search_layout(), Some(&set(&[])));
+        assert!(none.nodes.is_empty() && none.edges.is_empty());
     }
 
     // ── Keyboard order ─────────────────────────────────────────────────────
