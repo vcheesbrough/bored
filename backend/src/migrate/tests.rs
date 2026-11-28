@@ -511,3 +511,95 @@ async fn concurrent_role_logins_do_not_collide() {
         .await
         .expect("drop the probe role");
 }
+
+/// The `roles` step failing — here because the role does not exist, as it
+/// would not if the migration that creates it had been removed. What an
+/// operator reads when a deploy stops at this step:
+///
+/// * the steps return `Err`, which is `migrate`'s non-zero exit — and the
+///   `schema` step before it had succeeded, so it is this step's failure;
+/// * the failure line names the step and the error's class, and neither it
+///   nor anything else logged carries the password;
+/// * "migrations complete" is not claimed.
+#[tokio::test]
+async fn a_failed_roles_step_fails_migrate_and_logs_its_class_only() {
+    let (pool, _owner) = empty_test_database().await.expect("test database");
+    let password = "never-print-this-9c41";
+
+    let (outcome, logs) =
+        crate::tests::capture_logs_async(steps(&pool, "no_such_role_for_bored_tests", password))
+            .await;
+    // A role that is not there is Postgres's `42704`: a database error.
+    assert_eq!(outcome, Err(SchemaError::Database(ErrorType::DbEngine)));
+    assert!(
+        logs.contains("migrate step complete: schema is current"),
+        "{logs}"
+    );
+    assert!(logs.contains("migrate step failed"), "{logs}");
+    assert!(logs.contains("bored.migrate.step=\"roles\""), "{logs}");
+    assert!(logs.contains("error.type=\"db_engine\""), "{logs}");
+    assert!(
+        !logs.contains("the server's database role can log in"),
+        "{logs}"
+    );
+    assert!(!logs.contains(password), "{logs}");
+
+    // Control: the same steps, same database, with the role the migration
+    // really creates — so the failure above was the missing role.
+    steps(
+        &pool,
+        SERVER_ROLE,
+        crate::tests::db_support::TEST_SERVER_ROLE_PASSWORD,
+    )
+    .await
+    .expect("the steps succeed for the real role");
+}
+
+/// A failed `schema` step stops `migrate` there: the `roles` step does not
+/// run, so a database whose schema is in doubt is not handed a login.
+#[tokio::test]
+async fn the_roles_step_does_not_run_after_a_failed_schema_step() {
+    let (pool, _owner) = empty_test_database().await.expect("test database");
+    // A throwaway role, so "did the step run" can be read from the catalogue
+    // without touching the role every other test shares.
+    let role = probe_role(&pool).await;
+    steps(&pool, &role, "first").await.expect("migrate");
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = $1")
+        .bind(first_version())
+        .execute(&pool)
+        .await
+        .expect("corrupt a checksum");
+    let password_before: String =
+        sqlx::query_scalar("SELECT rolpassword FROM pg_authid WHERE rolname = $1")
+            .bind(&role)
+            .fetch_one(&pool)
+            .await
+            .expect("stored verifier");
+
+    let (outcome, logs) = crate::tests::capture_logs_async(steps(&pool, &role, "second")).await;
+    assert_eq!(outcome, Err(SchemaError::Changed(1)));
+    assert!(!logs.contains("bored.migrate.step=\"roles\""), "{logs}");
+    let password_after: String =
+        sqlx::query_scalar("SELECT rolpassword FROM pg_authid WHERE rolname = $1")
+            .bind(&role)
+            .fetch_one(&pool)
+            .await
+            .expect("stored verifier");
+    assert_eq!(password_after, password_before, "the role was not touched");
+
+    // Control: had the step run, the stored verifier would have changed (a
+    // new salt every time), so the equality above could have failed.
+    set_role_login(&pool, &role, "second").await.expect("set");
+    let password_set: String =
+        sqlx::query_scalar("SELECT rolpassword FROM pg_authid WHERE rolname = $1")
+            .bind(&role)
+            .fetch_one(&pool)
+            .await
+            .expect("stored verifier");
+    assert_ne!(password_set, password_before);
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .execute(&pool)
+        .await
+        .expect("drop the probe role");
+}

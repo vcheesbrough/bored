@@ -157,7 +157,7 @@ Three roles, each with one job (card #642 split the first two; the third is the 
 - **Rotating the backend's password:** write a new `/bored/<env>/server/database/password`, then redeploy. `migrate` sets it on the role and the deploy recreates the backend (`up --force-recreate`), which reads the new value. Between the write and the deploy the running backend is unaffected, unless it restarts: it would then read a password the role does not have yet.
 - **Rotating the owner's password:** `ALTER ROLE bored PASSWORD '…'` inside the running `bored-db` (Postgres reads `POSTGRES_PASSWORD` only when it first initialises its volume), then write the same value to `/bored/<env>/migrate/database/password`. The backend is not involved.
 - **Never give the backend the owner's login** (a `user` leaf of `bored`, or the owner's password, under `/bored/<env>/server/database`): it works, and silently undoes the split.
-- **The password never reaches a log.** `migrate` has Postgres build the `ALTER ROLE` statement itself (`format()` with `%L`, from a bound parameter), inside a transaction that first switches off statement, slow-statement and error-statement logging for itself; on bored's side only the error's class is ever logged.
+- **Keeping the password out of the logs.** `migrate` has Postgres build the `ALTER ROLE` statement itself (`format()` with `%L`, from a bound parameter), inside a transaction that first switches off, for itself, statement, slow-statement (plain and sampled) and error-statement logging; on bored's side only the error's class is ever logged. **One Postgres setting is beyond its reach: `log_transaction_sample_rate` must stay `0`** (its default; the compose file sets none of these). Postgres picks the transactions it logs in full when they start, before the transaction can opt out, so turning it on would write the statement, password included, to the server log on some deploys.
 
 **Adopting the split in an environment** (once, before its first deploy of 1.88 or later; it changes nothing the running 1.87 backend reads):
 
@@ -165,6 +165,7 @@ Three roles, each with one job (card #642 split the first two; the third is the 
 2. Create `/bored/<env>/migrate/server-role/password` as an alias of `/bored/<env>/server/database/password`.
 3. Create a read-only sovereign-config connection rooted at `/bored/<env>/migrate` and store its URL as the Woodpecker secret `bored_<env>_migrate_sovereign_access_url`.
 4. Deploy. The backend now logs in as `bored_app`. Its password is still the same *value* as the owner's.
+   `migrate` now takes its log level from its own subtree (default `info`), not the server's; see [Runtime configuration](#runtime-configuration).
 5. Give the owner a password of its own (rotate the owner, above), so the value the backend holds no longer opens the owner's login. Until this step the split is in place but the two passwords are equal.
 
 Doing step 5's rotation on the backend's password instead also works, at the cost of the restart window described above.
@@ -311,7 +312,13 @@ Each config group is written to its own sub-branch:
                                           # to bored
 /bored/{dev,prod}/migrate/server-role    # password (secret): what migrate sets on bored_app —
                                           # an alias of server/database/password
+/bored/{dev,prod}/migrate/observability  # optional: log-level for the migrate step (default info)
 ```
+
+`migrate` reads nothing under `/bored/{dev,prod}/server`, so the server's
+`observability/log-level` no longer applies to it: to see more of a failing migrate step, set
+`/bored/<env>/migrate/observability/log-level` (or alias it to the server's leaf) and redeploy.
+Its `environment` comes from compose (`APP_ENV`), as the server's does.
 
 `server/*` (`http-port`, `tls-cert`, `tls-key`, `static-dir`) is **never** stored in
 sovereign-config — it's image-internal and identical across deployments, set via defaults or the
@@ -471,6 +478,8 @@ BORED__DATABASE__HOST=localhost BORED__DATABASE__PASSWORD=dev-app cargo run -p b
 
 # Backend tests: each test creates its own database on the server DATABASE_URL names.
 # with-test-postgres.sh starts (and afterwards removes) a throwaway server for them.
+# Pointed at the bored-pg above instead, they reset bored_app's password to the suite's
+# own: re-run the migrate line afterwards.
 ./scripts/with-test-postgres.sh cargo test -p backend -p shared
 
 # Frontend (requires trunk + the wasm32-unknown-unknown target)

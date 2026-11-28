@@ -13,6 +13,13 @@ use crate::migrate::{SERVER_ROLE, migrator};
 /// sets the *same* role's password. With one value they all set the same
 /// thing and the order they run in cannot matter; a test that used its own
 /// would lock every other test's login out mid-run.
+///
+/// It also means a test run changes something outside its own `bored_test_*`
+/// databases: `bored_app`'s password on whichever server `DATABASE_URL`
+/// names. On the throwaway server from `scripts/with-test-postgres.sh` that
+/// is nothing. On a development Postgres whose backend logs in as
+/// `bored_app`, re-run `bored-backend migrate` afterwards to put that
+/// environment's own password back.
 pub(crate) const TEST_SERVER_ROLE_PASSWORD: &str = "bored-test-server-role";
 
 /// The `server-role` config group a test hands `migrate::run`.

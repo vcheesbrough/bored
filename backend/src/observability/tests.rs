@@ -2520,6 +2520,54 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
         "a step that succeeded is not an error"
     );
 
+    // The second step (card #642) is a root span of its own too.
+    let roles = spans
+        .iter()
+        .find(|span| span.name == "migrate roles")
+        .expect("the roles step's span");
+    assert_eq!(
+        roles.parent_span_id,
+        opentelemetry::trace::SpanId::INVALID,
+        "a root span"
+    );
+    assert_eq!(
+        attribute(roles, "bored.migrate.step"),
+        Some(Value::from("roles"))
+    );
+    assert_eq!(attribute(roles, semconv::attribute::ERROR_TYPE), None);
+    assert!(!matches!(
+        roles.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+
+    // And when it fails — a role that does not exist — its span says so,
+    // with the error's class.
+    crate::migrate::roles(&pool, "no_such_role_for_bored_tests", "unused")
+        .await
+        .expect_err("a missing role fails the step");
+    let spans = pipeline.finished_spans();
+    let failed_roles = spans
+        .iter()
+        .filter(|span| span.name == "migrate roles")
+        .find(|span| attribute(span, semconv::attribute::ERROR_TYPE).is_some())
+        .expect("the failed roles step's span");
+    assert_eq!(
+        failed_roles.parent_span_id,
+        opentelemetry::trace::SpanId::INVALID
+    );
+    assert_eq!(
+        attribute(failed_roles, semconv::attribute::ERROR_TYPE),
+        Some(Value::from("db_engine"))
+    );
+    assert!(matches!(
+        failed_roles.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+    let roles_spans_before = spans
+        .iter()
+        .filter(|span| span.name == "migrate roles")
+        .count();
+
     // Failure: a recorded checksum that no longer matches its file.
     sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00'")
         .execute(&pool)
@@ -2542,4 +2590,12 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
         failed.status,
         opentelemetry::trace::Status::Error { .. }
     ));
+    // The step after a failed one did not run: no new `migrate roles` span.
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.name == "migrate roles")
+            .count(),
+        roles_spans_before
+    );
 }

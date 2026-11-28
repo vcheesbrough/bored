@@ -323,12 +323,7 @@ pub(crate) async fn run(
     // first connection, so an unreachable database fails inside the step's
     // span, where it is recorded.
     let db = db::open(config, MIGRATE_CONNECTIONS);
-    let outcome = async {
-        schema(&db).await?;
-        // After `schema`: the role is created by a migration.
-        roles(&db, &server_role.password).await
-    }
-    .await;
+    let outcome = steps(&db, SERVER_ROLE, &server_role.password).await;
     // Hand the connections back to Postgres before the process exits, rather
     // than leaving the server to notice the sockets closed.
     db.close().await;
@@ -336,6 +331,16 @@ pub(crate) async fn run(
         tracing::info!("migrations complete");
     }
     outcome
+}
+
+/// The steps themselves, in order, stopping at the first that fails.
+///
+/// Apart from [`run`] only so a test can make the second step fail: `role`
+/// is always [`SERVER_ROLE`] outside tests (see [`set_role_login`]).
+async fn steps(db: &Db, role: &str, password: &str) -> Result<(), SchemaError> {
+    schema(db).await?;
+    // After `schema`: the role is created by a migration.
+    roles(db, role, password).await
 }
 
 /// The `schema` step: apply every embedded migration that is not applied
@@ -425,15 +430,22 @@ async fn schema(db: &Db) -> Result<(), SchemaError> {
 /// That means the plain password reaches the database server twice (as a
 /// parameter, then inside the statement), and the server must not write it
 /// to its log. The transaction therefore first turns off, for itself only
-/// (`SET LOCAL`), everything that would: statement logging, slow-statement
-/// logging, the statement text on an error, and bound parameters on an
-/// error. Those settings are a superuser's to change, which the owner login
-/// is (`scripts/deploy-app.sh` does the same for the SQL console's role).
+/// (`SET LOCAL`), everything that would and that a transaction can turn
+/// off: statement logging, slow-statement logging and its sampled form, the
+/// statement text on an error, and bound parameters on an error. Those
+/// settings are a superuser's to change, which the owner login is
+/// (`scripts/deploy-app.sh` does the same for the SQL console's role).
+///
+/// **One setting cannot be covered from here:**
+/// `log_transaction_sample_rate`. Postgres decides whether to log all of a
+/// transaction's statements when the transaction *starts*, before any
+/// `SET LOCAL` in it can run. It is off by default and bored's compose file
+/// does not set it; it must stay off on this server (README § Logins).
 ///
 /// On this side nothing formats it either: the spans carry a query *name*,
 /// sqlx's statement logging is off (`db::quiet`), and a failure is reduced to
 /// its class ([`SchemaError`]) — never the driver's message.
-async fn roles(db: &Db, password: &str) -> Result<(), SchemaError> {
+pub(crate) async fn roles(db: &Db, role: &str, password: &str) -> Result<(), SchemaError> {
     use tracing::Instrument as _;
 
     let span = tracing::info_span!(
@@ -446,7 +458,7 @@ async fn roles(db: &Db, password: &str) -> Result<(), SchemaError> {
     );
     let recorder = span.clone();
     async move {
-        match set_role_login(db, SERVER_ROLE, password).await {
+        match set_role_login(db, role, password).await {
             Ok(()) => {
                 tracing::info!(
                     bored.migrate.step = "roles",
@@ -475,8 +487,8 @@ async fn roles(db: &Db, password: &str) -> Result<(), SchemaError> {
 /// `role`'s login and password. See [`roles`] for the why.
 ///
 /// `role` is a parameter only so a test can aim this at a throwaway role
-/// (the real one is shared by every test on the server); `roles` always
-/// passes [`SERVER_ROLE`].
+/// (the real one is shared by every test on the server), or at one that
+/// does not exist; [`run`] always passes [`SERVER_ROLE`].
 async fn set_role_login(db: &Db, role: &str, password: &str) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
 
@@ -487,6 +499,10 @@ async fn set_role_login(db: &Db, role: &str, password: &str) -> Result<(), sqlx:
         "SET LOCAL log_min_duration_statement = -1",
         "SET LOCAL log_min_error_statement = 'panic'",
         "SET LOCAL log_parameter_max_length_on_error = 0",
+        // The sampled form of slow-statement logging (with
+        // `log_statement_sample_rate`): it logs the statement text too, and
+        // is not switched off by `log_min_duration_statement`.
+        "SET LOCAL log_min_duration_sample = -1",
     ] {
         sqlx::query(quieten)
             .execute(&mut *tx)
