@@ -24,14 +24,6 @@ this file is only the working-rules layer that used to be split across
 | **Remote / `gh` repo** | `vcheesbrough/bored` |
 | **Trunk** | `main` |
 | **Kanban board** | the bored product board on `https://bored.desync.link` (slug `bored-project`; resolve via `list_boards`) |
-| **Phase** | post-MVP — iteration semver is `1.N.x` (baseline §2 post-MVP form) |
-
-Iteration `N` matches the workspace **`Cargo.toml`** minor (`1.N.x`) at start of
-work; feature branches are `feat/iteration-N-short-slug` from `main`. Start a
-card with the **`start-iteration`** skill (baseline §1–§2); bored is post-MVP so
-versions are `1.N.x`. Leave `Cargo.toml` at `1.N.0`: the patch `x` is the
-release-versions plugin's gap-free counter on the `1.N` line (baseline §2, the
-`release-flow` skill; card #477, README § Versioning), never set by hand.
 
 **Release flow (the `release-flow` skill's per-repo facts):**
 
