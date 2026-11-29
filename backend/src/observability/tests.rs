@@ -582,8 +582,11 @@ async fn a_server_error_marks_the_span_and_the_metric_with_error_type() {
         .await;
     // Make the stored card unreadable (the same fault `tests/errors.rs` uses),
     // so listing the column fails inside the driver: a genuine 500.
+    // Schema changes are the owner's to make, not the server's role
+    // (card #642), so the fault is planted on an owner connection.
+    let mut owner = crate::tests::db_support::as_owner(&db).await;
     sqlx::query("ALTER TABLE cards ALTER COLUMN body DROP NOT NULL")
-        .execute(&db)
+        .execute(&mut owner)
         .await
         .unwrap();
     sqlx::query("UPDATE cards SET body = NULL")
@@ -2476,7 +2479,7 @@ fn process_memory_is_read_from_proc() {
 /// error status. Read from what the exporter received.
 #[tokio::test]
 async fn the_migrate_step_is_a_root_span_with_its_outcome() {
-    use crate::tests::db_support::empty_test_database;
+    use crate::tests::db_support::{empty_test_database, test_server_role};
 
     let (pipeline, subscriber) = Pipeline::new(CapturedWriter::default(), "info");
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -2489,7 +2492,9 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
 
     // Success: a fresh database, every migration applied.
     let (pool, config) = empty_test_database().await.expect("test database");
-    crate::migrate::run(&config).await.expect("migrate");
+    crate::migrate::run(&config, &test_server_role())
+        .await
+        .expect("migrate");
     let expected = crate::migrate::migrator().iter().count() as i64;
     let spans = pipeline.finished_spans();
     let step = spans
@@ -2515,12 +2520,60 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
         "a step that succeeded is not an error"
     );
 
+    // The second step (card #642) is a root span of its own too.
+    let roles = spans
+        .iter()
+        .find(|span| span.name == "migrate roles")
+        .expect("the roles step's span");
+    assert_eq!(
+        roles.parent_span_id,
+        opentelemetry::trace::SpanId::INVALID,
+        "a root span"
+    );
+    assert_eq!(
+        attribute(roles, "bored.migrate.step"),
+        Some(Value::from("roles"))
+    );
+    assert_eq!(attribute(roles, semconv::attribute::ERROR_TYPE), None);
+    assert!(!matches!(
+        roles.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+
+    // And when it fails — a role that does not exist — its span says so,
+    // with the error's class.
+    crate::migrate::roles(&pool, "no_such_role_for_bored_tests", "unused")
+        .await
+        .expect_err("a missing role fails the step");
+    let spans = pipeline.finished_spans();
+    let failed_roles = spans
+        .iter()
+        .filter(|span| span.name == "migrate roles")
+        .find(|span| attribute(span, semconv::attribute::ERROR_TYPE).is_some())
+        .expect("the failed roles step's span");
+    assert_eq!(
+        failed_roles.parent_span_id,
+        opentelemetry::trace::SpanId::INVALID
+    );
+    assert_eq!(
+        attribute(failed_roles, semconv::attribute::ERROR_TYPE),
+        Some(Value::from("db_engine"))
+    );
+    assert!(matches!(
+        failed_roles.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+    let roles_spans_before = spans
+        .iter()
+        .filter(|span| span.name == "migrate roles")
+        .count();
+
     // Failure: a recorded checksum that no longer matches its file.
     sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00'")
         .execute(&pool)
         .await
         .expect("corrupt the checksums");
-    crate::migrate::run(&config)
+    crate::migrate::run(&config, &test_server_role())
         .await
         .expect_err("migrate refuses changed migrations");
     let spans = pipeline.finished_spans();
@@ -2537,4 +2590,12 @@ async fn the_migrate_step_is_a_root_span_with_its_outcome() {
         failed.status,
         opentelemetry::trace::Status::Error { .. }
     ));
+    // The step after a failed one did not run: no new `migrate roles` span.
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.name == "migrate roles")
+            .count(),
+        roles_spans_before
+    );
 }

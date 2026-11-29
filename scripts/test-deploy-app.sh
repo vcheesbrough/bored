@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for scripts/deploy-app.sh (cards #471, #473, #489, #537, #640).
+# Tests for scripts/deploy-app.sh (cards #471, #473, #489, #537, #640, #642).
 #
 # deploy-app.sh is copied into a scratch tree beside a stand-in for the
 # script it runs, and a fake `docker` goes first on PATH. Every stand-in
@@ -83,10 +83,14 @@ reset() {
 }
 
 # Run deploy-app.sh with extra environment given as arguments to `env`.
-# PG_VOLUME is set as the pipeline sets it; a test can override it.
+# PG_VOLUME and the two access URLs (card #642) are set as the pipeline sets
+# them; a test can override any of them. To leave migrate's URL out of the
+# environment altogether, set MIGRATE_URL to another harmless assignment.
 run() {
   status=0
-  env PATH="$WORK_DIR/bin:$PATH" OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 PG_VOLUME=bored-dev-pg "$@" \
+  env PATH="$WORK_DIR/bin:$PATH" OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 PG_VOLUME=bored-dev-pg \
+    SOVEREIGN_CONFIG_ACCESS_URL_FILE=sovereign://server-url-secret \
+    "${MIGRATE_URL-SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE=sovereign://migrate-url-secret}" "$@" \
     sh "$WORK_DIR/scripts/deploy-app.sh" -p bored-dev -f deploy/docker-compose.yml \
     < /dev/null > "$WORK_DIR/out" 2>&1 || status=$?
 }
@@ -98,11 +102,11 @@ expected="docker volume inspect --format {{.Name}} bored-dev-pg
 compose-up-with-otel -p bored-dev -f deploy/docker-compose.yml up -d --pull always bored-db migrate
 docker compose -p bored-dev -f deploy/docker-compose.yml ps -aq migrate
 docker wait 0123abcd
-compose-up-with-otel -p bored-dev -f deploy/docker-compose.yml up -d --no-deps --wait --wait-timeout 120 bored
+compose-up-with-otel -p bored-dev -f deploy/docker-compose.yml up -d --force-recreate --no-deps --wait --wait-timeout 120 bored
 docker compose -p bored-dev -f deploy/docker-compose.yml --profile sqltool rm -sf sqltool
 docker compose -p bored-dev -f deploy/docker-compose.yml exec -T bored-db psql -v ON_ERROR_STOP=1 -q -U bored -d bored -c ALTER ROLE bored_pgweb NOLOGIN"
 if [ "$status" = 0 ] && [ "$(cat "$WORK_DIR/calls")" = "$expected" ]; then
-  pass "without the profile: volume checked, migrate run and waited for, backend up alone, console removed, login disabled"
+  pass "without the profile: volume checked, migrate run and waited for, backend recreated alone, console removed, login disabled"
 else
   fail "console off: status $status, calls: $(cat "$WORK_DIR/calls")"
 fi
@@ -191,6 +195,42 @@ if [ "$status" = 1 ] && [ "$(grep -c '' "$WORK_DIR/calls")" = 5 ] \
   pass "a failed backend up fails the deploy before the role or console is touched"
 else
   fail "failed backend up: status $status, calls: $(cat "$WORK_DIR/calls")"
+fi
+
+# --- two access URLs, never one (card #642) -----------------------------------
+#
+# migrate's own URL missing, blank, or the backend's: each stops the deploy
+# before docker is called at all, and the message never prints a URL.
+for case in missing blank same; do
+  reset
+  case "$case" in
+    missing)
+      # Set, run, unset — not a one-line prefix, which some shells keep set
+      # after a function call.
+      MIGRATE_URL=NOT_THE_URL=1
+      run COMPOSE_PROFILES=
+      unset MIGRATE_URL
+      ;;
+    blank)   run SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE= COMPOSE_PROFILES= ;;
+    same)    run SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE=sovereign://server-url-secret COMPOSE_PROFILES= ;;
+  esac
+  if [ "$status" != 0 ] && [ ! -s "$WORK_DIR/calls" ] \
+      && grep -q 'SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE' "$WORK_DIR/out" \
+      && ! grep -q 'url-secret' "$WORK_DIR/out"; then
+    pass "migrate's access URL $case: the deploy stops before anything starts, and prints no URL"
+  else
+    fail "migrate URL $case: status $status, calls: $(cat "$WORK_DIR/calls"), out: $(cat "$WORK_DIR/out")"
+  fi
+done
+# Control: with both set and different (every other test here) the deploy
+# runs, and neither URL is ever on a command line or in the output.
+reset
+run COMPOSE_PROFILES=
+if [ "$status" = 0 ] && [ -s "$WORK_DIR/calls" ] \
+    && ! grep -q 'url-secret' "$WORK_DIR/calls" "$WORK_DIR/out"; then
+  pass "two different access URLs deploy, and neither is printed or passed as an argument"
+else
+  fail "two URLs: status $status, calls: $(cat "$WORK_DIR/calls"), out: $(cat "$WORK_DIR/out")"
 fi
 
 # --- the migrate step (card #640) ---------------------------------------------
@@ -323,6 +363,8 @@ fi
 reset
 left=$(printf 'echo the-rest-of-the-step\n' | {
   PATH="$WORK_DIR/bin:$PATH" PG_VOLUME=bored-dev-pg COMPOSE_PROFILES=sqltool PGWEB_DB_PASSWORD=x PGWEB_AUTH_USER=u PGWEB_AUTH_PASS=p \
+    SOVEREIGN_CONFIG_ACCESS_URL_FILE=sovereign://server-url-secret \
+    SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE=sovereign://migrate-url-secret \
     sh "$WORK_DIR/scripts/deploy-app.sh" -p bored-dev -f deploy/docker-compose.yml > /dev/null 2>&1
   cat
 })

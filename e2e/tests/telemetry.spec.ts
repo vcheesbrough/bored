@@ -708,4 +708,17 @@ test.describe('migrate step telemetry', () => {
     expect(Number(attr(step.attributes, 'bored.migrate.applied'))).toBeGreaterThan(0);
     expect(attr(step.attributes, 'error.type')).toBeUndefined();
   });
+
+  // Its second step (card #642) gave the backend's database role its login.
+  // That it worked is already proven — the backend could not have started
+  // otherwise — so this is about the span: a root of its own, with no error.
+  test('the migrate step exports its roles step as a root span', async () => {
+    const step = await waitFor(
+      () => readReceiver().spans.find((s) => s.name === 'migrate roles' && service(s.resource) === 'bored'),
+      'the migrate roles span',
+    );
+    expect(step.parentSpanId ?? '').toBe('');
+    expect(attr(step.attributes, 'bored.migrate.step')).toBe('roles');
+    expect(attr(step.attributes, 'error.type')).toBeUndefined();
+  });
 });

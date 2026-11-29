@@ -7,6 +7,10 @@
 //! `SET ROLE` inside its own session, which applies exactly the role's
 //! privileges. Its per-database settings (read-only by default, timeouts),
 //! which only apply at login, are read back from the catalog.
+//!
+//! Every test here takes the **owner's** pool (`connect_test_as_owner`), not
+//! the default one that acts as the server's role (card #642): they read role
+//! catalogues and create tables and roles, which the server may not.
 
 use super::*;
 
@@ -32,7 +36,7 @@ async fn as_console(db: &crate::db::Db) -> sqlx::PgConnection {
 
 #[tokio::test]
 async fn the_console_role_exists_and_cannot_log_in_until_provisioned() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     let (can_login, superuser, has_password): (bool, bool, bool) = sqlx::query_as(
         "SELECT rolcanlogin, rolsuper, rolpassword IS NOT NULL FROM pg_authid \
          WHERE rolname = 'bored_pgweb'",
@@ -47,7 +51,7 @@ async fn the_console_role_exists_and_cannot_log_in_until_provisioned() {
 
 #[tokio::test]
 async fn the_console_role_can_read_but_not_write() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     sqlx::query("INSERT INTO boards (id, name) VALUES ('b1', 'readable')")
         .execute(&db)
         .await
@@ -87,7 +91,7 @@ async fn the_console_role_can_read_but_not_write() {
 /// `SELECT`. The role must not.
 #[tokio::test]
 async fn the_console_role_cannot_read_server_files() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     // Control: the application's own (superuser) login can — which is what
     // makes pointing the console at it dangerous.
     sqlx::query("SELECT pg_read_file('PG_VERSION', 0, 10)")
@@ -107,7 +111,7 @@ async fn the_console_role_cannot_read_server_files() {
 /// migration has to remember to grant the console anything.
 #[tokio::test]
 async fn tables_created_after_the_migration_are_readable() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     sqlx::query("CREATE TABLE added_later (id int)")
         .execute(&db)
         .await
@@ -129,7 +133,7 @@ async fn tables_created_after_the_migration_are_readable() {
 /// the statement and idle timeouts, and statement logging as the audit trail.
 #[tokio::test]
 async fn the_console_role_has_its_login_settings_in_this_database() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     let settings: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(s.setconfig) FROM pg_db_role_setting s \
          JOIN pg_roles r ON r.oid = s.setrole \
@@ -163,7 +167,7 @@ async fn the_console_role_has_its_login_settings_in_this_database() {
 /// sessions at once, then once more after the role exists.
 #[tokio::test]
 async fn the_role_creation_survives_concurrent_and_repeated_runs() {
-    let db = db::connect_test().await.expect("test db");
+    let db = db_support::connect_test_as_owner().await.expect("test db");
     let migration = include_str!("../../migrations/20261020000000_pgweb_readonly_role.sql");
     let start = migration.find("DO $$").expect("the CREATE ROLE block");
     let end = start + migration[start..].find("END $$;").expect("its end") + "END $$;".len();

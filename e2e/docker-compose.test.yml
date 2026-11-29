@@ -77,8 +77,14 @@ services:
       # fallback path e2e is meant to exercise.
       # Postgres (card #471): the throwaway `db` service below. A fixed test
       # password — the database lives and dies with this stack.
+      #
+      # The split login (card #642), as deployed: no user is named, so the
+      # backend logs in as its default, the read/write role `bored_app`, with
+      # the password `migrate` below gives that role. The owner's password
+      # (`bored-e2e`) is deliberately absent from this service — the whole
+      # suite therefore runs on a login that cannot change the schema.
       BORED__DATABASE__HOST: db
-      BORED__DATABASE__PASSWORD: bored-e2e
+      BORED__DATABASE__PASSWORD: bored-e2e-server-role
       BORED__OBSERVABILITY__ENVIRONMENT: test
       # Deliberately no APP_VERSION override. The frontend reloads itself when
       # /api/info reports a version its own bundle was not built from (see
@@ -115,9 +121,11 @@ services:
   # docker CLI) treats any attached container's exit — even a 0 — as the end
   # of an `--abort-on-container-exit` run.
   #
-  # Its database password is a literal environment variable here, unlike a
-  # deployment's secret file: a fixed test password on a throwaway database,
-  # already in this file for the backend and `db`.
+  # Its passwords are literal environment variables here, unlike a
+  # deployment's secret file: fixed test passwords on a throwaway database.
+  # Two of them (card #642): the owner's, which it logs in with (`bored`, its
+  # default user, the `db` service's POSTGRES_USER), and the one it gives the
+  # backend's role — the same value the backend above logs in with.
   migrate:
     image: ${TEST_IMAGE:?TEST_IMAGE must be set}
     command: ["./bored-backend", "migrate"]
@@ -133,6 +141,7 @@ services:
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       BORED__DATABASE__HOST: db
       BORED__DATABASE__PASSWORD: bored-e2e
+      BORED__SERVER_ROLE__PASSWORD: bored-e2e-server-role
       BORED__OBSERVABILITY__ENVIRONMENT: test
     depends_on:
       db:

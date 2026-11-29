@@ -1,12 +1,22 @@
 //! `bored-backend migrate`: the one-shot step every deploy runs before the
 //! server is replaced (card #640, the machine-global `migrations` skill).
 //!
-//! bored changes one kind of state outside its image today: the **schema**,
-//! the SQL migrations in `backend/migrations/` that `sqlx::migrate!` compiles
-//! into the binary. So `migrate` has exactly one step, `schema`. A later
-//! release that adds a backfill or external setup adds it here, after
-//! `schema`, as its own step with its own root span (skill §2: schema →
-//! stored data → external systems).
+//! `migrate` runs two steps, in this order, each in its own root span:
+//!
+//! 1. **`schema`** — the SQL migrations in `backend/migrations/` that
+//!    `sqlx::migrate!` compiles into the binary.
+//! 2. **`roles`** (card #642) — gives the server's database role
+//!    ([`SERVER_ROLE`], which a migration creates without a login) its
+//!    `LOGIN` and its password, from config. Not a migration file: a password
+//!    must never be in git, and it has to be set again whenever it is rotated.
+//!
+//! A later release that adds a backfill or other external setup adds it here
+//! as its own step (skill §2: schema → stored data → external systems).
+//!
+//! **Two logins (card #642).** `migrate` connects as the schema owner — the
+//! role that can create and drop — and is the only process that holds that
+//! password; it exits when it is done. The server connects as
+//! [`SERVER_ROLE`], which can read and write rows and nothing more.
 //!
 //! The split of duties:
 //!
@@ -30,7 +40,7 @@
 
 use sqlx::migrate::{MigrateError, Migrator};
 
-use crate::config::DatabaseConfig;
+use crate::config::{DatabaseConfig, ServerRoleConfig};
 use crate::db::{self, Db, DbOperation, DbQuery, Traced as _};
 use crate::error::ErrorType;
 
@@ -42,6 +52,16 @@ const MIGRATE_CONNECTIONS: u32 = 2;
 
 /// The table sqlx records applied migrations in (its default name).
 const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
+
+/// The role the server logs in as: read and write on bored's rows, no rights
+/// over the schema. Created — `NOLOGIN`, no password — by
+/// `backend/migrations/20261128120000_server_role.sql`, so this name and the
+/// one in that file are the same fact; the `roles` step below gives it its
+/// login. It is also the server's default `database.user`.
+pub(crate) const SERVER_ROLE: &str = crate::config::SERVER_DATABASE_USER;
+
+/// The catalogue the `roles` step writes, for its spans' table name.
+const ROLES_CATALOG: &str = "pg_authid";
 
 /// The embedded migrations, from `backend/migrations/`, compiled into the
 /// binary, configured the way every caller here needs them.
@@ -288,19 +308,22 @@ pub(crate) async fn verify(db: &Db) -> Result<(), SchemaError> {
 // The migrate command
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Run every migrate step, in order, against the database `config` names.
-/// Called by `main` for `bored-backend migrate`; the process exits non-zero
-/// on `Err`, which is what fails the deploy.
+/// Run every migrate step, in order, against the database `config` names
+/// (as the schema owner). Called by `main` for `bored-backend migrate`; the
+/// process exits non-zero on `Err`, which is what fails the deploy.
 ///
 /// # Errors
 ///
-/// A step failed; the steps after it (none yet) do not run.
-pub(crate) async fn run(config: &DatabaseConfig) -> Result<(), SchemaError> {
+/// A step failed; the steps after it do not run.
+pub(crate) async fn run(
+    config: &DatabaseConfig,
+    server_role: &ServerRoleConfig,
+) -> Result<(), SchemaError> {
     // `connect_lazy_with` opens nothing here; the first status read is the
     // first connection, so an unreachable database fails inside the step's
     // span, where it is recorded.
     let db = db::open(config, MIGRATE_CONNECTIONS);
-    let outcome = schema(&db).await;
+    let outcome = steps(&db, SERVER_ROLE, &server_role.password).await;
     // Hand the connections back to Postgres before the process exits, rather
     // than leaving the server to notice the sockets closed.
     db.close().await;
@@ -308,6 +331,16 @@ pub(crate) async fn run(config: &DatabaseConfig) -> Result<(), SchemaError> {
         tracing::info!("migrations complete");
     }
     outcome
+}
+
+/// The steps themselves, in order, stopping at the first that fails.
+///
+/// Apart from [`run`] only so a test can make the second step fail: `role`
+/// is always [`SERVER_ROLE`] outside tests (see [`set_role_login`]).
+async fn steps(db: &Db, role: &str, password: &str) -> Result<(), SchemaError> {
+    schema(db).await?;
+    // After `schema`: the role is created by a migration.
+    roles(db, role, password).await
 }
 
 /// The `schema` step: apply every embedded migration that is not applied
@@ -377,6 +410,151 @@ async fn schema(db: &Db) -> Result<(), SchemaError> {
     }
     .instrument(span)
     .await
+}
+
+/// The `roles` step (card #642): let the server's role log in, with the
+/// password config names, inside its own root span.
+///
+/// Idempotent — the statement sets the role's login and password to what
+/// they should be, whatever they were — and run on **every** deploy, so
+/// rotating the password is a write to the config leaf and a redeploy.
+///
+/// # Where the password goes, and where it must not
+///
+/// `ALTER ROLE` is a utility statement, which Postgres will not take a bound
+/// parameter for. So the statement is *built by Postgres itself*: `format()`
+/// with `%L` quotes the password as a literal (and `%I` the role name as an
+/// identifier), from two bound parameters, and the text it returns is what is
+/// then run. No quoting is done here, so no password can break out of it.
+///
+/// That means the plain password reaches the database server twice (as a
+/// parameter, then inside the statement), and the server must not write it
+/// to its log. The transaction therefore first turns off, for itself only
+/// (`SET LOCAL`), everything that would and that a transaction can turn
+/// off: statement logging, slow-statement logging and its sampled form, the
+/// statement text on an error, and bound parameters on an error. Those
+/// settings are a superuser's to change, which the owner login is
+/// (`scripts/deploy-app.sh` does the same for the SQL console's role).
+///
+/// **One setting cannot be covered from here:**
+/// `log_transaction_sample_rate`. Postgres decides whether to log all of a
+/// transaction's statements when the transaction *starts*, before any
+/// `SET LOCAL` in it can run. It is off by default and bored's compose file
+/// does not set it; it must stay off on this server (README § Logins).
+///
+/// On this side nothing formats it either: the spans carry a query *name*,
+/// sqlx's statement logging is off (`db::quiet`), and a failure is reduced to
+/// its class ([`SchemaError`]) — never the driver's message.
+pub(crate) async fn roles(db: &Db, role: &str, password: &str) -> Result<(), SchemaError> {
+    use tracing::Instrument as _;
+
+    let span = tracing::info_span!(
+        parent: None,
+        "migrate roles",
+        otel.kind = "internal",
+        otel.status_code = tracing::field::Empty,
+        bored.migrate.step = "roles",
+        error.type = tracing::field::Empty,
+    );
+    let recorder = span.clone();
+    async move {
+        match set_role_login(db, role, password).await {
+            Ok(()) => {
+                tracing::info!(
+                    bored.migrate.step = "roles",
+                    "migrate step complete: the server's database role can log in"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                let error = SchemaError::from(error);
+                recorder.record("error.type", error.error_type());
+                recorder.record("otel.status_code", "ERROR");
+                tracing::error!(
+                    bored.migrate.step = "roles",
+                    error.type = error.error_type(),
+                    "migrate step failed: {error}"
+                );
+                Err(error)
+            }
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+/// One transaction: quieten the server's log, lock the role catalogue, set
+/// `role`'s login and password. See [`roles`] for the why.
+///
+/// `role` is a parameter only so a test can aim this at a throwaway role
+/// (the real one is shared by every test on the server), or at one that
+/// does not exist; [`run`] always passes [`SERVER_ROLE`].
+async fn set_role_login(db: &Db, role: &str, password: &str) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+
+    // `SET LOCAL`: for this transaction only, gone at commit or rollback, so
+    // the connection goes back to the pool as it came.
+    for quieten in [
+        "SET LOCAL log_statement = 'none'",
+        "SET LOCAL log_min_duration_statement = -1",
+        "SET LOCAL log_min_error_statement = 'panic'",
+        "SET LOCAL log_parameter_max_length_on_error = 0",
+        // The sampled form of slow-statement logging (with
+        // `log_statement_sample_rate`): it logs the statement text too, and
+        // is not switched off by `log_min_duration_statement`.
+        "SET LOCAL log_min_duration_sample = -1",
+    ] {
+        sqlx::query(quieten)
+            .execute(&mut *tx)
+            .traced(DbQuery::new(
+                "migrate.quieten_statement_log",
+                DbOperation::Set,
+                "pg_settings",
+            ))
+            .await?;
+    }
+
+    // A role is one row for the whole cluster, and `ALTER ROLE` does not
+    // lock it: two `migrate`s on one cluster, in different databases, would
+    // have the second fail with `tuple concurrently updated`. (Each
+    // environment has its own Postgres, so that is the test suite — one
+    // database per test — rather than a deploy.) sqlx's migration lock is an
+    // advisory lock, which is per database and cannot help. This lock is on
+    // the shared catalogue itself, so it is cluster-wide: the second waits,
+    // then sets the same thing. SHARE ROW EXCLUSIVE conflicts with itself and
+    // with writers, not with the reads every login makes.
+    sqlx::query("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .traced(DbQuery::new(
+            "migrate.lock_roles",
+            DbOperation::Lock,
+            ROLES_CATALOG,
+        ))
+        .await?;
+
+    let statement: String =
+        sqlx::query_scalar("SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', $1, $2)")
+            .bind(role)
+            .bind(password)
+            .fetch_one(&mut *tx)
+            .traced(DbQuery::new(
+                "migrate.quote_role_login",
+                DbOperation::Select,
+                ROLES_CATALOG,
+            ))
+            .await?;
+    // `AssertSqlSafe`: sqlx wants a `&'static str` unless told the text is
+    // safe to run. It is — Postgres wrote it, quoting both values itself.
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&mut *tx)
+        .traced(DbQuery::new(
+            "migrate.set_role_login",
+            DbOperation::Alter,
+            ROLES_CATALOG,
+        ))
+        .await?;
+
+    tx.commit().await
 }
 
 #[cfg(test)]

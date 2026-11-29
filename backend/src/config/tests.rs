@@ -17,7 +17,7 @@ fn cfg(entries: &[(&str, &str)]) -> Config {
         .iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect();
-    apply_defaults(Config::builder())
+    apply_defaults(Config::builder(), SERVER_DATABASE_USER)
         .expect("defaults should apply")
         // Wrapped exactly as `build_config` wraps it, so tests exercise trimming.
         .add_source(Trimmed(env_source().source(Some(source))))
@@ -42,7 +42,7 @@ fn cfg_with_sovereign(sovereign: &[(&str, &str)], env: &[(&str, &str)]) -> Confi
         .iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect();
-    apply_defaults(Config::builder())
+    apply_defaults(Config::builder(), SERVER_DATABASE_USER)
         .expect("defaults should apply")
         .add_source(Trimmed(layer))
         .add_source(Trimmed(env_source().source(Some(source))))
@@ -388,8 +388,85 @@ fn database_loads_from_env_with_port_name_and_user_defaults() {
     assert_eq!(database.host, "bored-db");
     assert_eq!(database.port, 5432);
     assert_eq!(database.name, "bored");
-    assert_eq!(database.user, "bored");
+    // `cfg` builds the server's config: its default login is the read/write
+    // role, not the schema owner (card #642). Spelled out, not the constant,
+    // so the test also pins the name the migration creates.
+    assert_eq!(database.user, "bored_app");
     assert_eq!(database.password, "s3cret");
+}
+
+/// The one default that differs by command (card #642): `migrate` defaults to
+/// the schema owner, the server to the read/write role, and an explicit
+/// `user` beats either.
+#[test]
+fn the_default_database_user_depends_on_the_command() {
+    let env: HashMap<String, String> = [
+        ("BORED__DATABASE__HOST", "bored-db"),
+        ("BORED__DATABASE__PASSWORD", "s3cret"),
+    ]
+    .iter()
+    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+    .collect();
+    let user_for = |default_user: &str, env: &HashMap<String, String>| {
+        let config = apply_defaults(Config::builder(), default_user)
+            .expect("defaults should apply")
+            .add_source(Trimmed(env_source().source(Some(env.clone()))))
+            .build()
+            .expect("config should build");
+        load_group::<DatabaseConfig>(&config, "database")
+            .expect("should load")
+            .user
+    };
+    assert_eq!(user_for(OWNER_DATABASE_USER, &env), "bored");
+    assert_eq!(user_for(SERVER_DATABASE_USER, &env), "bored_app");
+
+    let mut overridden = env.clone();
+    overridden.insert("BORED__DATABASE__USER".to_string(), "someone".to_string());
+    assert_eq!(user_for(OWNER_DATABASE_USER, &overridden), "someone");
+    assert_eq!(user_for(SERVER_DATABASE_USER, &overridden), "someone");
+}
+
+// ---------------------------------------------------------------------------
+// server-role (card #642) — read by `migrate` only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn server_role_loads_from_env_and_from_the_store() {
+    // The snake_case spelling a shell (and compose) can actually set.
+    let from_env = cfg(&[("BORED__SERVER_ROLE__PASSWORD", "from-env")]);
+    let role: ServerRoleConfig = load_group(&from_env, "server-role").expect("should load");
+    assert_eq!(role.password, "from-env");
+
+    let from_store = cfg_with_sovereign(&[("server-role.password", "from-the-store")], &[]);
+    let role: ServerRoleConfig = load_group(&from_store, "server-role").expect("should load");
+    assert_eq!(role.password, "from-the-store");
+}
+
+/// No default and no "skip": a `migrate` without the password must fail,
+/// not leave the server's role without a login (or with an old password).
+#[test]
+fn server_role_without_a_password_fails_to_load() {
+    let absent = cfg(&[]);
+    assert!(load_group::<ServerRoleConfig>(&absent, "server-role").is_err());
+
+    let blank = cfg(&[("BORED__SERVER_ROLE__PASSWORD", "   ")]);
+    assert!(load_group::<ServerRoleConfig>(&blank, "server-role").is_err());
+
+    // The database password is not a fallback for it.
+    let only_database = cfg(&[
+        ("BORED__DATABASE__HOST", "bored-db"),
+        ("BORED__DATABASE__PASSWORD", "s3cret"),
+    ]);
+    assert!(load_group::<ServerRoleConfig>(&only_database, "server-role").is_err());
+}
+
+#[test]
+fn server_role_debug_redacts_the_password() {
+    let config = cfg(&[("BORED__SERVER_ROLE__PASSWORD", "never-print-me")]);
+    let role: ServerRoleConfig = load_group(&config, "server-role").expect("should load");
+    let rendered = format!("{role:?}");
+    assert!(!rendered.contains("never-print-me"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
 }
 
 #[test]

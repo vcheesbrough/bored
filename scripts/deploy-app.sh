@@ -14,6 +14,12 @@
 #   BORED_ALLOW_EMPTY_DB               `1` creates a missing PG_VOLUME instead of
 #                                      refusing — a genuinely new environment only
 #   COMPOSE_PROFILES                   naming `sqltool` enables the SQL console
+#   SOVEREIGN_CONFIG_ACCESS_URL_FILE   the backend's sovereign-config access URL
+#                                      (rooted at /bored/<env>/server)
+#   SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE
+#                                      `migrate`'s own (rooted at
+#                                      /bored/<env>/migrate; card #642). Required,
+#                                      and must not be the backend's
 # Required only when COMPOSE_PROFILES names `sqltool` (rendered from
 # /bored/devops/<env>/compose):
 #   PGWEB_DB_PASSWORD                  password for the read-only bored_pgweb role
@@ -78,6 +84,25 @@ case ",${COMPOSE_PROFILES:-}," in
     export PGWEB_AUTH_B64=""
     ;;
 esac
+
+# --- two access URLs, never one (card #642) ---------------------------------
+#
+# `migrate` logs in as the schema owner and the backend as a read/write role,
+# and what keeps the owner's password out of the backend is that each
+# container is given a different sovereign-config connection. Compose would
+# happily mount an empty secret, or the same URL twice; both are refused
+# here, before anything is started. The same URL in both would "work" — and
+# quietly put the owner's credential back within the backend's reach.
+#
+# Nothing here prints either value: they are credentials.
+if [ -z "${SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE:-}" ]; then
+  echo "ERROR: SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE is required (migrate's sovereign-config access URL, rooted at /bored/<env>/migrate)" >&2
+  exit 1
+fi
+if [ "$SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE" = "${SOVEREIGN_CONFIG_ACCESS_URL_FILE:-}" ]; then
+  echo "ERROR: SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE is the backend's access URL; migrate needs its own connection, so the backend cannot read the schema owner's password" >&2
+  exit 1
+fi
 
 # --- the database volume (card #537) ----------------------------------------
 #
@@ -173,7 +198,14 @@ echo "==> migrate exited 0"
 # Named service only: with the console's profile active, a bare `up --wait`
 # would start pgweb too and wait on it, before its role can log in (the role
 # gets its password below).
-"$here/compose-up-with-otel.sh" "$@" up -d --no-deps --wait --wait-timeout 120 bored
+#
+# `--force-recreate` (card #642): `migrate` has just set the backend's
+# database password to whatever the store holds now. A deploy of a new image
+# replaces the backend anyway; a redeploy of the same image would otherwise
+# leave it running with the password it read at its own startup, and after a
+# rotation that password no longer opens a new connection. Recreating it
+# every time makes "write the leaf, redeploy" the whole of a rotation.
+"$here/compose-up-with-otel.sh" "$@" up -d --force-recreate --no-deps --wait --wait-timeout 120 bored
 
 # compose-up-with-otel.sh hides the rendered OTEL_* variables from the docker
 # CLI it runs; the plain `docker compose` calls below must not see them either
