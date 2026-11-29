@@ -374,13 +374,17 @@ networks:
     external: true
 
 secrets:
-  # Sourced from the Woodpecker secret `bored_{dev,prod}_sovereign_access_url`,
-  # exposed as this env var at deploy time; compose materialises it as a file
+  # Sourced from the sovereign-config leaf
+  # /woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_sovereign_access_url,
+  # served to the pipeline as `from_secret` by the broker and exposed as this
+  # env var at deploy time; compose materialises it as a file
   # rather than leaving the connection URL in the container's process env.
   SOVEREIGN_CONFIG_ACCESS_URL_FILE:
     environment: SOVEREIGN_CONFIG_ACCESS_URL_FILE
   # `migrate`'s own connection (card #642), rooted at /bored/<env>/migrate:
-  # the Woodpecker secret `bored_{dev,prod}_migrate_sovereign_access_url`.
+  # the sovereign-config leaf
+  # /woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_migrate_sovereign_access_url,
+  # served to the pipeline as `from_secret` by the broker.
   # Mounted into `migrate` alone — it is what can read the schema owner's
   # password.
   SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE:

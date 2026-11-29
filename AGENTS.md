@@ -261,9 +261,10 @@ layering model and subtree layout.
   the one group that stays out of sovereign-config — it's image-internal, set via
   `Dockerfile` `ENV BORED__SERVER__*` or in-code defaults.
 - **Rotating an access URL:** sovereign-config `rotate_connection` + rewrite the
-  Woodpecker secret (`bored_{dev,prod}_sovereign_access_url` for the server,
-  `bored_{dev,prod}_migrate_sovereign_access_url` for `migrate`; both themselves stored
-  in sovereign-config) + redeploy. No app change, no image rebuild.
+  sovereign-config leaf that holds it, under `/woodpecker/repos/vcheesbrough/bored/`
+  (`bored_{dev,prod}_sovereign_access_url` for the server,
+  `bored_{dev,prod}_migrate_sovereign_access_url` for `migrate`; the broker serves
+  both to the pipeline as `from_secret`) + redeploy. No app change, no image rebuild.
 - **Bumping the sovereign-config server:** the provider dependency in
   `backend/Cargo.toml` negotiates a protocol version on connect, so a server upgrade
   needs no bored rebuild. Bump the `tag` to pick up client fixes, and before the
@@ -419,7 +420,7 @@ card #640. How it runs: README § Migrations.
 | **Steps** | two, in order: `schema`, the embedded `backend/migrations/` (root span `migrate schema`); then `roles` (card #642), which gives the server's database role `bored_app` its `LOGIN` and password from config, on every run (root span `migrate roles`). A backfill or external setup a release needs is added as a later step, never to the server |
 | **Server** | verifies at startup (`migrate::verify`, from `db::connect`) and refuses a pending, changed or failed migration; it never applies one |
 | **Deploy order** | `scripts/deploy-app.sh`: Postgres + `migrate`, `docker wait` on its container (not `compose wait`, which misses one that already exited), then `up --no-deps bored`. Do not fold `migrate` back into one `up`: compose would stop the running backend before a failing `migrate` |
-| **Credentials** | its own sovereign-config access URL, the secret file `SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE` (Woodpecker secret `bored_{dev,prod}_migrate_sovereign_access_url`), rooted at `/bored/<env>/migrate`: `database/*` is the owner's login, `server-role/password` what it sets on `bored_app`. The server's URL cannot read that subtree. Never a credential in `environment:` (e2e's fixed test passwords are the one exception) |
+| **Credentials** | its own sovereign-config access URL, the secret file `SOVEREIGN_CONFIG_MIGRATE_ACCESS_URL_FILE` (the sovereign-config leaf `/woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_migrate_sovereign_access_url`, served to the pipeline as `from_secret` by the broker), rooted at `/bored/<env>/migrate`: `database/*` is the owner's login, `server-role/password` what it sets on `bored_app`. The server's URL cannot read that subtree. Never a credential in `environment:` (e2e's fixed test passwords are the one exception) |
 | **Logins** | split (card #642): `migrate` is the schema owner `bored`, a superuser; the server is `bored_app`, created by a migration with read/write on rows, `SELECT` on `_sqlx_migrations`, and nothing over the schema. README § Logins |
 
 - **Every migration works with the release before it** (expand, then contract

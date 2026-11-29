@@ -163,7 +163,7 @@ Three roles, each with one job (card #642 split the first two; the third is the 
 
 1. Create `/bored/<env>/migrate/database/password` holding the current owner password — today's `/bored/<env>/server/database/password` — and make `/bored/devops/<env>/compose/POSTGRES_PASSWORD` an alias of it.
 2. Create `/bored/<env>/migrate/server-role/password` as an alias of `/bored/<env>/server/database/password`.
-3. Create a read-only sovereign-config connection rooted at `/bored/<env>/migrate` and store its URL as the Woodpecker secret `bored_<env>_migrate_sovereign_access_url`.
+3. Create a read-only sovereign-config connection rooted at `/bored/<env>/migrate` and store its URL in the sovereign-config leaf `/woodpecker/repos/vcheesbrough/bored/bored_<env>_migrate_sovereign_access_url`, served to the pipeline as `from_secret` by the broker.
 4. Deploy. The backend now logs in as `bored_app`. Its password is still the same *value* as the owner's.
    `migrate` now takes its log level from its own subtree (default `info`), not the server's; see [Runtime configuration](#runtime-configuration).
 5. Give the owner a password of its own (rotate the owner, above), so the value the backend holds no longer opens the owner's login. Until this step the split is in place but the two passwords are equal.
@@ -331,12 +331,12 @@ missing.
 
 **Access URLs.** Each environment has two read-only sovereign-config connections, each scoped to
 its own subtree: the server's (`/bored/dev/server`, `/bored/prod/server`) and `migrate`'s
-(`/bored/dev/migrate`, `/bored/prod/migrate`; card #642). Both are stored as Woodpecker secrets
-**in sovereign-config itself** —
+(`/bored/dev/migrate`, `/bored/prod/migrate`; card #642). bored has no secrets stored in
+Woodpecker: each URL is a leaf **in sovereign-config itself** —
 `/woodpecker/repos/vcheesbrough/bored/bored_{dev,prod}_sovereign_access_url` and
-`…/bored_{dev,prod}_migrate_sovereign_access_url` — alongside bored's other Woodpecker secrets (the
-mini-config broker cutover). Rotation is `rotate_connection` + rewrite that Woodpecker secret +
-redeploy; no app change, no image rebuild.
+`…/bored_{dev,prod}_migrate_sovereign_access_url` — served to the pipeline as `from_secret` by the
+broker, alongside the other values the pipeline reads that way (the mini-config broker cutover).
+Rotation is `rotate_connection` + rewrite that leaf + redeploy; no app change, no image rebuild.
 
 **Version pin.** `backend/Cargo.toml` pins `sovereign-config-provider` to a sovereign-config
 release tag (currently `3.0.1`, the oldest release that speaks protocol `v6`; the deployed server
